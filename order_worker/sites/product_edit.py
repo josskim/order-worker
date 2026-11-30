@@ -302,7 +302,11 @@ async def _ownerclan(browser: Browser, site_code: str, product_code: str, change
 
 
 async def _onchannel(browser: Browser, site_code: str, product_code: str, changes: dict[str, Any], preview: bool) -> dict[str, Any]:
-    from order_worker.sites.onchannel_registration import ONCHANNEL_SHIPPING_LEAD_TIME, _select_address
+    from order_worker.sites.onchannel_registration import (
+        ONCHANNEL_SHIPPING_LEAD_TIME,
+        _enforce_shipping_policy,
+        _select_address,
+    )
 
     account_code = "onch3" if site_code == "onchannel" else site_code
     account = next((item for item in ONCHANNEL_ACCOUNTS if item[0] == account_code), None)
@@ -441,6 +445,11 @@ async def _onchannel(browser: Browser, site_code: str, product_code: str, change
             await manufactured.fill("상세페이지참고")
         if options_tab_open:
             await _click_onchannel_options_step(editor)
+        late_shipping_policy_changed = await _enforce_shipping_policy(editor)
+        if late_shipping_policy_changed:
+            shipping_policy_changed = True
+            if "발송일" not in applied:
+                applied.append("발송일")
         # The edit popup exposes the action visually as "승인 요청", but its
         # accessibility name is not stable. The site-owned class is the
         # reliable selector on the live form.

@@ -214,6 +214,48 @@ async def _keep_requested_category(page: Page) -> None:
         pass
 
 
+async def _set_hidden_or_visible_input(locator, value: str) -> bool:
+    """Set a form input even when its tab is currently hidden.
+
+    The OnChannel editor re-renders the basic-information tab while moving
+    between steps.  A normal Playwright ``fill`` is not reliable after that
+    tab is hidden, so update the DOM value and emit the same events the site
+    uses for its form state.
+    """
+    current = await locator.input_value()
+    if current == value:
+        return False
+    await locator.evaluate(
+        """(element, nextValue) => {
+            element.value = nextValue;
+            element.dispatchEvent(new Event('input', {bubbles: true}));
+            element.dispatchEvent(new Event('change', {bubbles: true}));
+        }""",
+        value,
+    )
+    actual = await locator.input_value()
+    if actual != value:
+        raise RuntimeError("온채널 발송일 입력값을 저장 직전에 반영하지 못했습니다.")
+    return True
+
+
+async def _enforce_shipping_policy(page: Page) -> bool:
+    """Re-apply the dispatch-date policy after all tab/image interactions."""
+    shipping_fields = page.locator('input[name="product_trans_info[]"]')
+    if await shipping_fields.count() < 3:
+        raise RuntimeError("온채널 발송일 입력란을 찾지 못했습니다.")
+    changed = await _set_hidden_or_visible_input(
+        shipping_fields.nth(2), ONCHANNEL_SHIPPING_LEAD_TIME
+    )
+    delivery_time = page.locator('input[name="deliver_time"]').first
+    if await delivery_time.count():
+        changed = (
+            await _set_hidden_or_visible_input(delivery_time, ONCHANNEL_SHIPPING_LEAD_TIME)
+            or changed
+        )
+    return changed
+
+
 async def _load_notice_fields(page: Page, notice_label: str) -> None:
     """Select the notice category and wait for its dynamic fields to render."""
     await _select_text(page, "#onch_sel_cate", notice_label)
@@ -395,6 +437,10 @@ async def run_account(request: dict[str, Any], account_payload: dict[str, Any], 
                 image_paths = await asyncio.to_thread(_download_images, account_payload, work_dir)
                 await _fill_basic_form(page, request, account_payload, image_paths)
                 await _set_options(page, request, account_payload)
+                # Image uploads and the options step can re-render the basic
+                # form and restore the site's default dispatch date. Re-apply
+                # and verify it immediately before preview/save.
+                await _enforce_shipping_policy(page)
                 if preview:
                     return {"site": label, "siteCode": site_code, "success": True, "preview": True, "productCode": product_code, "message": "온채널 필수값 자동입력 검증 완료(임시저장 전 중단)"}
 
