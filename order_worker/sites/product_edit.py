@@ -302,7 +302,7 @@ async def _ownerclan(browser: Browser, site_code: str, product_code: str, change
 
 
 async def _onchannel(browser: Browser, site_code: str, product_code: str, changes: dict[str, Any], preview: bool) -> dict[str, Any]:
-    from order_worker.sites.onchannel_registration import _select_address
+    from order_worker.sites.onchannel_registration import ONCHANNEL_SHIPPING_LEAD_TIME, _select_address
 
     account_code = "onch3" if site_code == "onchannel" else site_code
     account = next((item for item in ONCHANNEL_ACCOUNTS if item[0] == account_code), None)
@@ -335,6 +335,18 @@ async def _onchannel(browser: Browser, site_code: str, product_code: str, change
         renamed_options = False
         renamed_existing: list[tuple[str, str]] = []
         renamed_changed: list[tuple[str, str]] = []
+        shipping_policy_changed = False
+        shipping_fields = editor.locator('input[name="product_trans_info[]"]')
+        if await shipping_fields.count() >= 3:
+            if await shipping_fields.nth(2).input_value() != ONCHANNEL_SHIPPING_LEAD_TIME:
+                await shipping_fields.nth(2).fill(ONCHANNEL_SHIPPING_LEAD_TIME)
+                shipping_policy_changed = True
+                applied.append("발송일")
+        delivery_time = editor.locator('input[name="deliver_time"]')
+        if await delivery_time.count() and await delivery_time.input_value() != ONCHANNEL_SHIPPING_LEAD_TIME:
+            await delivery_time.fill(ONCHANNEL_SHIPPING_LEAD_TIME)
+            shipping_policy_changed = True
+            applied.append("상품정보고시 발송일")
         if title:
             await editor.locator('input[name="product_nm"]').fill(title)
             applied.append("상품명")
@@ -402,7 +414,7 @@ async def _onchannel(browser: Browser, site_code: str, product_code: str, change
                         raise RuntimeError(f"온채널 새 옵션이 목록에 생성되지 않았습니다: {label}")
         if preview:
             return _message(applied, True)
-        if not title and price is None and not missing_options and not renamed_options:
+        if not title and price is None and not missing_options and not renamed_options and not shipping_policy_changed:
             return {**_message(applied, False), "alreadyProcessed": True}
         basic_step = editor.get_by_role("link", name="기본 정보 입력", exact=True)
         if await basic_step.count():

@@ -23,6 +23,7 @@ REGISTER_LIST_URL = "https://www.onch3.co.kr/pending_products_management.php"
 REGISTER_URL = "https://www.onch3.co.kr/regist_pending_products.php"
 MANAGEMENT_URL = "https://www.onch3.co.kr/products_management.php"
 LABELS = {"onch3": "온채널", "Fonch3": "F온채널"}
+ONCHANNEL_SHIPPING_LEAD_TIME = "평균1~2일 / 주문폭주,리오더시 개별출고일정 안내"
 
 
 def _contains_product_code(text: str, product_code: str) -> bool:
@@ -306,7 +307,7 @@ async def _fill_basic_form(
     for index, value in enumerate([
         onchannel.get("shippingCutoff") or "오후2시",
         onchannel.get("shippingOrigin") or "제조사",
-        onchannel.get("shippingLeadTime") or "평균1~2일 / 주문폭주,리오더시 개별출고일정 안내",
+        ONCHANNEL_SHIPPING_LEAD_TIME,
     ]):
         await shipping_fields.nth(index).fill(str(value))
     await page.locator('input[name="product_return_comment"]').fill(str(onchannel.get("returnGuide") or ""))
@@ -324,7 +325,7 @@ async def _fill_basic_form(
     await page.locator('input[name="kc_gov"]').fill(str(notice_values.get("kcAgency") or "해당사항없음"))
     await page.locator('input[name="kc_sec"]').fill(str(notice_values.get("kcNumber") or "해당사항없음"))
     await page.locator('input[name="kc_name"]').fill(str(notice_values.get("kcCompany") or "해당사항없음"))
-    await page.locator('input[name="deliver_time"]').fill(str(notice_values.get("deliveryTime") or ""))
+    await page.locator('input[name="deliver_time"]').fill(ONCHANNEL_SHIPPING_LEAD_TIME)
     await page.locator('input[name="prd_color"]').fill(str(notice_values.get("color") or "상세페이지참고"))
     await page.locator('input[name="prd_meas"]').fill(str(notice_values.get("size") or "상세페이지참고"))
     await page.locator('input[name="make_import"]').fill(str(notice_values.get("manufacturer") or "조원"))
