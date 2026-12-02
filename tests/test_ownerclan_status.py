@@ -6,6 +6,7 @@ from order_worker.sites import ownerclan_status
 
 from order_worker.sites.ownerclan_status import (
     _goto,
+    _click_product_search,
     _select_product_name_search,
     option_payload_has_status,
     option_values_match,
@@ -118,3 +119,43 @@ def test_ownerclan_navigation_does_not_wait_for_network_idle() -> None:
         timeout=15000,
     )
     page.evaluate.assert_awaited_once_with("window.stop()")
+
+
+def test_ownerclan_search_click_accepts_current_visible_search_button() -> None:
+    class FakeControl:
+        def __init__(self, label: str) -> None:
+            self.label = label
+            self.clicked = False
+
+        async def inner_text(self) -> str:
+            return self.label
+
+        async def get_attribute(self, name: str) -> str:
+            return ""
+
+        async def click(self) -> None:
+            self.clicked = True
+
+    class FakeControls:
+        def __init__(self) -> None:
+            self.items = [FakeControl("초기화"), FakeControl("검색")]
+
+        async def count(self) -> int:
+            return len(self.items)
+
+        def nth(self, index: int) -> FakeControl:
+            return self.items[index]
+
+    class FakePage:
+        def __init__(self) -> None:
+            self.controls = FakeControls()
+
+        def locator(self, selector: str) -> FakeControls:
+            assert selector == 'button:visible, input[type="button"]:visible, input[type="submit"]:visible'
+            return self.controls
+
+    page = FakePage()
+    asyncio.run(_click_product_search(page))
+
+    assert page.controls.items[0].clicked is False
+    assert page.controls.items[1].clicked is True

@@ -175,6 +175,39 @@ async def _stop_loading(page: Page) -> None:
         pass
 
 
+async def _click_product_search(page: Page) -> None:
+    """Click the current product-search control across Ownerclan layouts."""
+    controls = page.locator(
+        'button:visible, input[type="button"]:visible, input[type="submit"]:visible'
+    )
+    for index in range(await controls.count()):
+        control = controls.nth(index)
+        labels = [
+            await control.inner_text(),
+            await control.get_attribute("value") or "",
+            await control.get_attribute("aria-label") or "",
+            await control.get_attribute("title") or "",
+        ]
+        onclick = (await control.get_attribute("onclick") or "").casefold()
+        if "searchprd" in onclick or any(_normalize(label) == "검색" for label in labels):
+            await control.click()
+            return
+    raise RuntimeError("오너클랜 상품 검색 버튼을 찾지 못했습니다.")
+
+
+async def _find_product_result(page: Page, product_code: str):
+    """Find the one visible result row containing the requested intranet code."""
+    edit_links = page.locator('a[href*="GoPrdinfo"]:visible')
+    matches = []
+    for index in range(await edit_links.count()):
+        edit_link = edit_links.nth(index)
+        row = edit_link.locator("xpath=ancestor::tr[1]")
+        row_text = await row.inner_text()
+        if _normalize(product_code) in _normalize(row_text):
+            matches.append((row, edit_link))
+    return matches, await edit_links.count()
+
+
 async def _goto(page: Page, url: str) -> None:
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=15000)
@@ -223,28 +256,28 @@ async def _search_product(page: Page, product_code: str, account):
     # 두 계정 모두 모델명으로 범위를 제한한 뒤 검색한다.
     await _select_product_name_search(page)
     await search_input.fill(product_code)
-    try:
-        await page.locator('button[onclick*="SearchPrd"]:visible').first.click()
-    except PlaywrightTimeoutError:
-        pass
+    await _click_product_search(page)
     try:
         await page.wait_for_load_state("domcontentloaded", timeout=10000)
     except PlaywrightTimeoutError:
         pass
-    await page.wait_for_timeout(600)
+    deadline = asyncio.get_running_loop().time() + 12
+    matches = []
+    visible_count = 0
+    while True:
+        matches, visible_count = await _find_product_result(page, product_code)
+        if matches or asyncio.get_running_loop().time() >= deadline:
+            break
+        await page.wait_for_timeout(250)
     await _stop_loading(page)
 
-    edit_links = page.locator('a[href*="GoPrdinfo"]')
-    count = await edit_links.count()
-    if count == 0:
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise RuntimeError(f"오너클랜 상품 검색 결과가 1건이 아닙니다: {product_code} ({len(matches)}건)")
+    if visible_count == 0:
         raise ProductNotFound(product_code)
-    if count != 1:
-        raise RuntimeError(f"오너클랜 상품 검색 결과가 1건이 아닙니다: {product_code} ({count}건)")
-    row = edit_links.first.locator("xpath=ancestor::tr[1]")
-    row_text = await row.inner_text()
-    if _normalize(product_code) not in _normalize(row_text):
-        raise RuntimeError(f"오너클랜 검색 결과에서 상품코드를 확인하지 못했습니다: {product_code}")
-    return row, edit_links.first
+    raise RuntimeError(f"오너클랜 검색 결과에서 상품코드를 확인하지 못했습니다: {product_code}")
 
 
 async def _open_editor(page: Page, edit_link) -> Page:
