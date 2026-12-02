@@ -6,7 +6,7 @@ from order_worker.sites import ownerclan_status
 
 from order_worker.sites.ownerclan_status import (
     _goto,
-    _select_model_search,
+    _select_product_name_search,
     option_payload_has_status,
     option_values_match,
     row_has_status,
@@ -81,19 +81,27 @@ def test_unknown_status_cannot_be_reported_as_already_selling() -> None:
             asyncio.run(ownerclan_status.product_status(MagicMock(), "G126280", ("ownerclan", "", "", "오너클랜"), restock=True))
 
 
-def test_ownerclan_search_uses_model_field() -> None:
+def test_ownerclan_search_uses_product_name_label() -> None:
     page = MagicMock()
     search_type = MagicMock()
     search_type.first = search_type
     search_type.wait_for = AsyncMock()
+    options = MagicMock()
+    options.evaluate_all = AsyncMock(
+        return_value=[
+            {"value": "all", "text": "통합검색"},
+            {"value": "product-name-v2", "text": "상품명"},
+        ]
+    )
+    search_type.locator.return_value = options
     search_type.select_option = AsyncMock()
     page.locator.return_value = search_type
 
-    asyncio.run(_select_model_search(page))
+    asyncio.run(_select_product_name_search(page))
 
     page.locator.assert_called_once_with('select[name="s_check"]:visible')
     search_type.wait_for.assert_awaited_once_with(state="visible", timeout=10000)
-    search_type.select_option.assert_awaited_once_with("model")
+    search_type.select_option.assert_awaited_once_with("product-name-v2")
 
 
 def test_ownerclan_navigation_does_not_wait_for_network_idle() -> None:

@@ -130,9 +130,37 @@ def discontinued_result(site: str, site_code: str, action: str, product_code: st
     }
 
 
-async def _select_model_search(page: Page) -> None:
+async def _select_product_name_search(page: Page) -> None:
     search_type = page.locator('select[name="s_check"]:visible').first
     await search_type.wait_for(state="visible", timeout=10000)
+    # 오너클랜 검색폼의 내부 value가 변경될 수 있으므로 고정 value가
+    # 아니라 현재 화면에 표시되는 검색 기준명으로 상품명 검색을 선택한다.
+    options = await search_type.locator("option").evaluate_all(
+        "els => els.map(option => ({ value: option.value, text: (option.textContent || '').trim() }))"
+    )
+    product_name_option = next(
+        (
+            option
+            for option in options
+            if str(option.get("text") or "").strip() == "상품명"
+        ),
+        None,
+    )
+    if product_name_option is None:
+        product_name_option = next(
+            (
+                option
+                for option in options
+                if "상품명" in str(option.get("text") or "")
+            ),
+            None,
+        )
+    if product_name_option is not None:
+        await search_type.select_option(str(product_name_option["value"]))
+        return
+
+    # 이전 화면과 테스트용 페이지가 표시명 없이 기존 value만 제공하는
+    # 경우에는 호환성을 위해 예전 값을 마지막 fallback으로 사용한다.
     await search_type.select_option("model")
 
 
@@ -193,7 +221,7 @@ async def _search_product(page: Page, product_code: str, account):
     # 통합검색은 상품명 등에 같은 코드가 포함된 여러 상품을 반환할 수 있다.
     # 오너클랜의 모델명에는 인트라넷 G/F 코드가 정확히 저장되어 있으므로
     # 두 계정 모두 모델명으로 범위를 제한한 뒤 검색한다.
-    await _select_model_search(page)
+    await _select_product_name_search(page)
     await search_input.fill(product_code)
     try:
         await page.locator('button[onclick*="SearchPrd"]:visible').first.click()
