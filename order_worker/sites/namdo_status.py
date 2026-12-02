@@ -11,6 +11,10 @@ from order_worker.sites.namdo_registration import MANAGEMENT_URL, SITE, SITE_COD
 from order_worker.sites.status_utils import ProductNotFound, failed, normalize, option_matches, product_not_found
 
 
+SEARCH_RESULT_TIMEOUT_MS = 15000
+SEARCH_RESULT_POLL_MS = 250
+
+
 async def _dismiss_policy_modal(page: Page) -> None:
     mask = page.locator(".n-modal-mask:visible")
     if await mask.count():
@@ -33,6 +37,25 @@ async def _select_product_tab(page: Page, *, soldout_only: bool) -> None:
         await page.wait_for_timeout(500)
 
 
+async def _find_exact_product_row(page: Page, product_code: str) -> Locator:
+    deadline = asyncio.get_running_loop().time() + SEARCH_RESULT_TIMEOUT_MS / 1000
+    while asyncio.get_running_loop().time() < deadline:
+        rows = page.locator("tbody tr").filter(has_text=product_code)
+        exact: list[Locator] = []
+        for index in range(await rows.count()):
+            row = rows.nth(index)
+            names = row.locator(".product-name-cell")
+            if await names.count() and normalize((await names.first.inner_text()).split("_", 1)[0]) == normalize(product_code):
+                exact.append(row)
+        if exact:
+            if len(exact) != 1:
+                raise RuntimeError(f"{SITE}: 상품코드 {product_code} 검색 결과가 {len(exact)}건이라 처리하지 않았습니다.")
+            return exact[0]
+        await page.wait_for_timeout(SEARCH_RESULT_POLL_MS)
+
+    raise ProductNotFound(product_code)
+
+
 async def _search(page: Page, product_code: str, *, soldout_only: bool = False) -> Locator:
     await _management(page)
     await _select_product_tab(page, soldout_only=soldout_only)
@@ -41,20 +64,11 @@ async def _search(page: Page, product_code: str, *, soldout_only: bool = False) 
         raise RuntimeError(f"{SITE}: 상품 검색 입력란을 찾지 못했습니다.")
     await search.fill(product_code)
     await search.press("Enter")
-    await page.wait_for_timeout(800)
 
-    rows = page.locator("tbody tr").filter(has_text=product_code)
-    exact: list[Locator] = []
-    for index in range(await rows.count()):
-        row = rows.nth(index)
-        names = row.locator(".product-name-cell")
-        if await names.count() and normalize((await names.first.inner_text()).split("_", 1)[0]) == normalize(product_code):
-            exact.append(row)
-    if not exact:
-        raise ProductNotFound(product_code)
-    if len(exact) != 1:
-        raise RuntimeError(f"{SITE}: 상품코드 {product_code} 검색 결과가 {len(exact)}건이라 처리하지 않았습니다.")
-    return exact[0]
+    # 남도마켓 목록은 검색 요청 후 결과 테이블이 비동기로 갱신됩니다.
+    # 고정 800ms만 기다리면 실제 상품이 있어도 빈 목록을 읽어 상품없음으로
+    # 오판할 수 있으므로, 정확한 상품 행이 나타날 때까지 제한 시간 내 재확인한다.
+    return await _find_exact_product_row(page, product_code)
 
 
 async def _open_edit(page: Page, product_code: str) -> None:
