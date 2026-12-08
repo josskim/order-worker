@@ -12,7 +12,7 @@ from playwright.async_api import Page, async_playwright
 
 from order_worker import config
 from order_worker.sites.ownerclan import ACCOUNTS
-from order_worker.sites.ownerclan_status import _select_product_name_search, row_has_remote_status
+from order_worker.sites.ownerclan_status import _click_product_search, _select_product_name_search, row_has_remote_status
 
 
 LOGIN_URL = "https://ownerclan.com/vender/login.php"
@@ -70,7 +70,7 @@ async def _registered_product_snapshot(page: Page, product_code: str) -> dict[st
         raise RuntimeError(f"오너클랜 상품관리 화면에 접근하지 못했습니다: {page.url}")
     await _select_product_name_search(page)
     await page.locator('input[name="search"]:visible').first.fill(product_code)
-    await page.locator('button[onclick*="SearchPrd"]:visible').first.click()
+    await _click_product_search(page)
     try:
         await page.wait_for_load_state("domcontentloaded", timeout=10000)
     except Exception:

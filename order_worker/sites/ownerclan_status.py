@@ -175,24 +175,27 @@ async def _stop_loading(page: Page) -> None:
         pass
 
 
-async def _click_product_search(page: Page) -> None:
+async def _click_product_search(page: Page, timeout_seconds: float = 10.0) -> None:
     """Click the current product-search control across Ownerclan layouts."""
-    controls = page.locator(
-        'button:visible, input[type="button"]:visible, input[type="submit"]:visible'
-    )
-    for index in range(await controls.count()):
-        control = controls.nth(index)
-        labels = [
-            await control.inner_text(),
-            await control.get_attribute("value") or "",
-            await control.get_attribute("aria-label") or "",
-            await control.get_attribute("title") or "",
-        ]
-        onclick = (await control.get_attribute("onclick") or "").casefold()
-        if "searchprd" in onclick or any(_normalize(label) == "검색" for label in labels):
-            await control.click()
-            return
-    raise RuntimeError("오너클랜 상품 검색 버튼을 찾지 못했습니다.")
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    while asyncio.get_running_loop().time() < deadline:
+        controls = page.locator(
+            'button:visible, input[type="button"]:visible, input[type="submit"]:visible'
+        )
+        for index in range(await controls.count()):
+            control = controls.nth(index)
+            labels = [
+                await control.inner_text(),
+                await control.get_attribute("value") or "",
+                await control.get_attribute("aria-label") or "",
+                await control.get_attribute("title") or "",
+            ]
+            onclick = (await control.get_attribute("onclick") or "").casefold()
+            if "searchprd" in onclick or any(_normalize(label) == "검색" for label in labels):
+                await control.click()
+                return
+        await asyncio.sleep(0.25)
+    raise RuntimeError(f"오너클랜 상품 검색 버튼을 찾지 못했습니다: {page.url}")
 
 
 async def _find_product_result(page: Page, product_code: str):
