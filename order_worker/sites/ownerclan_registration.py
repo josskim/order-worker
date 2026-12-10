@@ -192,6 +192,12 @@ async def _fill_form(page: Page, request: dict[str, Any], account: dict[str, Any
     await page.fill("#production", str(account["manufacturer"]))
     await page.fill('input[name="model"]', str(account["modelName"]))
     await page.fill("#sellprice", str(request["salePrice"]))
+    # The current OwnerClan form defaults quantity pricing to "use", even
+    # when the payload has no quantity discount rows. That blocks submission
+    # with a "수량별 판매 단가를 반영해 주세요" validation error. Both the
+    # regular and F accounts share this form, and our payload does not define
+    # quantity discounts, so explicitly select "미사용" for both.
+    await page.locator("#sellprice_by_quantity1").check()
     await page.locator("#tax_mode1").check()
     await _dismiss_warning_overlay(page)
     await _set_options(page, [str(value) for value in request.get("colors", [])], [str(value) for value in request.get("sizes", [])])
