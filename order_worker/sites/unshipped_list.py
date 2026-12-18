@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
-from playwright.async_api import Page, async_playwright
+from playwright.async_api import Error as PlaywrightError, Page, async_playwright
 
 from order_worker import config
 from order_worker.database_transport import connection
@@ -21,6 +21,9 @@ from order_worker.sites import (
 
 
 KST = ZoneInfo("Asia/Seoul")
+OWNERCLAN_CHANNELS = {"ownerclan", "Fownerclan"}
+SPECIALOFFER_LOGIN_URL = "https://specialoffer.kr/bbs/login.php"
+SPECIALOFFER_HOME_URL = "https://specialoffer.kr/mypage/page.php?code=seller_main"
 CHANNELS = (
     ("ownerclan", "오너클랜"),
     ("Fownerclan", "F오너클랜"),
@@ -64,6 +67,16 @@ SHIPPED_STATUS = re.compile(
     r"송장\s*(등록|입력|출력)|운송장|배송\s*(중|완료)|출고\s*(완료|완료)|발송\s*완료|취소|반품|환불|반송",
     re.IGNORECASE,
 )
+OWNERCLAN_SHIPPED_VALUES = {
+    "배송중",
+    "배송완료",
+    "출고완료",
+    "발송완료",
+    "취소",
+    "반품",
+    "환불",
+    "반송",
+}
 class ChannelLoginError(RuntimeError):
     pass
 
@@ -185,7 +198,7 @@ def _record_values(record: dict[str, Any]) -> list[str]:
     return [value for value in values if value]
 
 
-def _matches_order(record: dict[str, Any], order: dict[str, Any]) -> bool:
+def _matches_order(record: dict[str, Any], order: dict[str, Any], site: str | None = None) -> bool:
     values = _record_values(record)
     headers = [str(header or "") for header in record.get("headers", [])]
     order_indexes = [index for index, header in enumerate(headers) if ORDER_HEADER.search(header)]
@@ -194,19 +207,27 @@ def _matches_order(record: dict[str, Any], order: dict[str, Any]) -> bool:
         for index in order_indexes
         if index < len(record.get("cells", []))
     ]
-    if not selected_values:
+    if not selected_values and site not in OWNERCLAN_CHANNELS:
         selected_values = values
 
     keys = [str(order.get("order_num1") or ""), str(order.get("order_num2") or "")]
+    if site in OWNERCLAN_CHANNELS:
+        if not selected_values:
+            return False
+        normalized_values = {_normalized(value) for value in selected_values}
+        return any(_normalized(key) in normalized_values for key in filter(None, keys))
+
     for key in filter(None, keys):
         if any(_has_order_key(value, key) for value in selected_values):
             return True
     return False
 
 
-def _record_is_unshipped(record: dict[str, Any]) -> bool:
+def _record_is_unshipped(record: dict[str, Any], site: str | None = None) -> bool:
     headers = [str(header or "") for header in record.get("headers", [])]
     cells = [str(cell or "") for cell in record.get("cells", [])]
+    if site in OWNERCLAN_CHANNELS and any(_normalized(value) in OWNERCLAN_SHIPPED_VALUES for value in cells):
+        return False
     status_indexes = [index for index, header in enumerate(headers) if STATUS_HEADER.search(header)]
     status_values = [cells[index] for index in status_indexes if index < len(cells)]
     return not any(SHIPPED_STATUS.search(value) for value in status_values)
@@ -250,10 +271,10 @@ def _matched_orders(
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     matched: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
     for record in records:
-        if not _record_is_unshipped(record):
+        if not _record_is_unshipped(record, site):
             continue
         for order in orders:
-            if order.get("site") == site and _matches_order(record, order):
+            if order.get("site") == site and _matches_order(record, order, site):
                 matched[int(order["id"])] = (order, record)
     return [matched[key] for key in sorted(matched)]
 
@@ -356,7 +377,10 @@ async def _raise_if_login_page(page: Page, site: str) -> None:
 
 
 async def _open(page: Page, url: str, site: str) -> dict[str, Any]:
-    await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+    if site == "special":
+        await specialoffer_invoice.goto_with_retry(page, url)
+    else:
+        await page.goto(url, wait_until="domcontentloaded", timeout=45000)
     await _raise_if_login_page(page, site)
     try:
         await page.wait_for_load_state("networkidle", timeout=8000)
@@ -379,7 +403,26 @@ async def _login(page: Page, site: str) -> None:
             user_id, password, label = domeggook_invoice.ACCOUNTS[site]
             await domeggook_invoice.login(page, user_id, password, label, validate_login_url=False)
         elif site == "special":
-            await specialoffer_invoice.login(page, validate_login_url=False)
+            await specialoffer_invoice.goto_with_retry(page, SPECIALOFFER_LOGIN_URL)
+            await page.locator("#login_id").wait_for(state="visible", timeout=20000)
+            await page.fill("#login_id", specialoffer_invoice.USER_ID)
+            await page.fill("#login_pw", specialoffer_invoice.PASSWORD)
+            await page.click("#login_fld > dl > dd:nth-child(5) > button", no_wait_after=True)
+            try:
+                await page.wait_for_url(
+                    lambda url: "/bbs/login.php" not in url,
+                    wait_until="domcontentloaded",
+                    timeout=60000,
+                )
+            except PlaywrightError:
+                if "/bbs/login.php" in page.url:
+                    raise ChannelLoginError("로그인 후 페이지 이동을 확인하지 못했습니다.") from None
+
+            # Match the collection worker's authenticated landing-page flow
+            # without running its order-state-changing actions.
+            await specialoffer_invoice.goto_with_retry(page, SPECIALOFFER_HOME_URL)
+            await _raise_if_login_page(page, site)
+            await specialoffer_invoice.close_popup(page)
         elif site == "domegod":
             await domesin_invoice.login(page)
         else:

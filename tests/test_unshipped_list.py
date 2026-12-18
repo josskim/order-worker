@@ -24,7 +24,6 @@ def test_unshipped_list_covers_eight_requested_channels():
     [
         ("ownerclan", "https://ownerclan.com/vender/login.php"),
         ("domeggook", "https://domeggook.com/ssl/member/mem_loginForm.php"),
-        ("special", "https://specialoffer.kr/bbs/login.php"),
     ],
 )
 def test_login_url_is_checked_after_protected_route_not_after_submit(monkeypatch, site, login_url):
@@ -45,6 +44,37 @@ def test_login_url_is_checked_after_protected_route_not_after_submit(monkeypatch
     asyncio.run(unshipped_list._login(page, site))
 
     assert asyncio.run(unshipped_list._is_login_page(page, site))
+
+
+def test_specialoffer_login_rejects_staying_on_login_page(monkeypatch):
+    class Locator:
+        async def wait_for(self, **_kwargs):
+            return None
+
+    class Page:
+        url = unshipped_list.SPECIALOFFER_LOGIN_URL
+
+        def locator(self, _selector):
+            return Locator()
+
+        async def fill(self, _selector, _value):
+            return None
+
+        async def click(self, _selector, **_kwargs):
+            return None
+
+        async def wait_for_url(self, *_args, **_kwargs):
+            raise unshipped_list.PlaywrightError("navigation timeout")
+
+    async def goto_with_retry(_page, _url):
+        return None
+
+    monkeypatch.setattr(unshipped_list.specialoffer_invoice, "USER_ID", "test-user")
+    monkeypatch.setattr(unshipped_list.specialoffer_invoice, "PASSWORD", "test-password")
+    monkeypatch.setattr(unshipped_list.specialoffer_invoice, "goto_with_retry", goto_with_retry)
+
+    with pytest.raises(unshipped_list.ChannelLoginError, match="로그인 후 페이지 이동"):
+        asyncio.run(unshipped_list._login(Page(), "special"))
 
 
 @pytest.mark.parametrize(
@@ -113,6 +143,91 @@ def test_filters_rows_already_shipped_or_cancelled():
     assert not unshipped_list._record_is_unshipped(shipped)
     assert not unshipped_list._record_is_unshipped(cancelled)
     assert unshipped_list._record_is_unshipped(preparing)
+
+
+@pytest.mark.parametrize("site", ["ownerclan", "Fownerclan"])
+@pytest.mark.parametrize("status", ["배송중", "배송완료"])
+def test_ownerclan_filters_actual_shipping_status_values_without_relying_on_header(site, status):
+    record = {
+        "headers": ["주문번호", "상품명", "처리단계"],
+        "cells": ["OC-123456", "재킷", status],
+    }
+
+    assert not unshipped_list._record_is_unshipped(record, site)
+
+
+def test_ownerclan_keeps_payment_and_shipping_preparation_statuses_as_unshipped():
+    for status in ("결제완료", "배송준비"):
+        record = {"headers": ["주문번호", "상태"], "cells": ["OC-123456", status]}
+        assert unshipped_list._record_is_unshipped(record, "ownerclan")
+
+
+def test_ownerclan_matching_requires_an_exact_order_number_column_value():
+    order = {"order_num1": "20261218123456", "order_num2": "item-123"}
+    embedded_number = {
+        "headers": ["주문일시", "상품명", "상태"],
+        "cells": ["2026-12-18", "상품 20261218123456 세트", "배송준비"],
+    }
+    decorated_number = {
+        "headers": ["주문번호", "상품명"],
+        "cells": ["prefix-20261218123456-suffix", "상품"],
+    }
+
+    assert not unshipped_list._matches_order(embedded_number, order, "ownerclan")
+    assert not unshipped_list._matches_order(decorated_number, order, "ownerclan")
+
+
+def test_ownerclan_matching_normalizes_formatting_in_order_number_column():
+    record = {"headers": ["주문코드", "상품명"], "cells": ["OC-123 456", "재킷"]}
+    order = {"order_num1": "OC123456", "order_num2": ""}
+
+    assert unshipped_list._matches_order(record, order, "Fownerclan")
+
+
+def test_specialoffer_login_uses_collection_landing_flow_without_order_actions(monkeypatch):
+    class Locator:
+        async def wait_for(self, **_kwargs):
+            return None
+
+    class Page:
+        url = ""
+
+        def locator(self, _selector):
+            return Locator()
+
+        async def fill(self, _selector, _value):
+            return None
+
+        async def click(self, _selector, **_kwargs):
+            return None
+
+        async def wait_for_url(self, predicate, **_kwargs):
+            self.url = "https://specialoffer.kr/mypage/page.php?code=seller_main"
+            assert predicate(self.url)
+
+    page = Page()
+    navigations = []
+    popup_closes = []
+
+    async def goto_with_retry(_page, url):
+        navigations.append(url)
+        _page.url = url
+
+    async def close_popup(_page):
+        popup_closes.append(True)
+
+    monkeypatch.setattr(unshipped_list.specialoffer_invoice, "USER_ID", "test-user")
+    monkeypatch.setattr(unshipped_list.specialoffer_invoice, "PASSWORD", "test-password")
+    monkeypatch.setattr(unshipped_list.specialoffer_invoice, "goto_with_retry", goto_with_retry)
+    monkeypatch.setattr(unshipped_list.specialoffer_invoice, "close_popup", close_popup)
+
+    asyncio.run(unshipped_list._login(page, "special"))
+
+    assert navigations == [
+        unshipped_list.SPECIALOFFER_LOGIN_URL,
+        unshipped_list.SPECIALOFFER_HOME_URL,
+    ]
+    assert popup_closes == [True]
 
 
 def test_reads_channel_order_date_using_korea_time():
