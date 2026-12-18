@@ -124,6 +124,24 @@ def test_reads_channel_order_date_using_korea_time():
     assert unshipped_list._channel_order_date(record) == "2026-12-18T09:35:00+09:00"
 
 
+def test_shipped_date_range_uses_yesterday_and_today_in_korea_time():
+    reference_at = datetime.fromisoformat("2026-12-18T17:30:00+09:00")
+
+    start_at, end_at = unshipped_list._shipped_date_range(reference_at)
+
+    assert start_at.isoformat() == "2026-12-17T00:00:00+09:00"
+    assert end_at.isoformat() == "2026-12-19T00:00:00+09:00"
+
+
+def test_shipped_date_range_handles_utc_reference_across_korea_date_boundary():
+    reference_at = datetime.fromisoformat("2026-12-17T16:30:00+00:00")
+
+    start_at, end_at = unshipped_list._shipped_date_range(reference_at)
+
+    assert start_at.isoformat() == "2026-12-17T00:00:00+09:00"
+    assert end_at.isoformat() == "2026-12-19T00:00:00+09:00"
+
+
 def test_builds_product_image_url_using_existing_image_host_paths():
     assert unshipped_list._image_url("item.jpg", "image1", "P123") == "https://image.prahashop.shop/intra_product/P123/item.jpg"
     assert unshipped_list._image_url("detail.jpg", "image2", "P123") == "https://image.prahashop.shop/intra_image/P123/detail.jpg"
@@ -198,8 +216,12 @@ def test_internal_order_failure_does_not_stop_channel_queries(monkeypatch):
             return None
 
     monkeypatch.setattr(unshipped_list, "async_playwright", Playwright)
+    monkeypatch.setattr(unshipped_list, "_now", lambda: datetime.fromisoformat("2026-12-18T17:30:00+09:00"))
 
-    def fail_internal_orders(_start_at, _end_at):
+    queried_period = {}
+
+    def fail_internal_orders(start_at, end_at):
+        queried_period.update(start_at=start_at, end_at=end_at)
         raise RuntimeError("internal query unavailable")
 
     async def login(_page, _site):
@@ -222,3 +244,9 @@ def test_internal_order_failure_does_not_stop_channel_queries(monkeypatch):
     assert result["intranetQuerySuccess"] is False
     assert result["intranetQueryError"] == "인트라넷 주문 조회 실패"
     assert result["status"] == "partial"
+    assert queried_period == {
+        "start_at": datetime.fromisoformat("2026-12-17T00:00:00+09:00"),
+        "end_at": datetime.fromisoformat("2026-12-19T00:00:00+09:00"),
+    }
+    assert result["shippedDateFrom"] == "2026-12-17"
+    assert result["shippedDateTo"] == "2026-12-18"

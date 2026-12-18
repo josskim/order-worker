@@ -76,6 +76,12 @@ def _now() -> datetime:
     return datetime.now(KST)
 
 
+def _shipped_date_range(reference_at: datetime) -> tuple[datetime, datetime]:
+    reference_kst = reference_at.replace(tzinfo=KST) if reference_at.tzinfo is None else reference_at.astimezone(KST)
+    today_start = reference_kst.replace(hour=0, minute=0, second=0, microsecond=0)
+    return today_start - timedelta(days=1), today_start + timedelta(days=1)
+
+
 def _format_datetime(value: Any) -> str | None:
     if value is None:
         return None
@@ -129,8 +135,8 @@ def _load_recent_delivered_orders(start_at: datetime, end_at: datetime) -> list[
                 ) AS image ON TRUE
                 WHERE o.site = ANY(%s)
                   AND o.stat = '배송완료'
-                  AND o.order_date >= %s
-                  AND o.order_date < %s
+                  AND o.gls_date >= %s
+                  AND o.gls_date < %s
                 ORDER BY o.gls_date DESC NULLS LAST, o.id DESC
                 """,
                 (sites, start_at.astimezone(KST).replace(tzinfo=None), end_at.astimezone(KST).replace(tzinfo=None)),
@@ -462,10 +468,14 @@ def _make_item(order: dict[str, Any], label: str, record: dict[str, Any]) -> dic
 
 async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
     checked_at = _now()
-    start_at = checked_at - timedelta(days=14)
+    start_at, end_at = _shipped_date_range(checked_at)
+    shipment_period = {
+        "shippedDateFrom": start_at.date().isoformat(),
+        "shippedDateTo": (end_at - timedelta(days=1)).date().isoformat(),
+    }
     intranet_query_error = None
     try:
-        internal_orders = _load_recent_delivered_orders(start_at, checked_at)
+        internal_orders = _load_recent_delivered_orders(start_at, end_at)
     except Exception:
         internal_orders = []
         intranet_query_error = "인트라넷 주문 조회 실패"
@@ -514,6 +524,7 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
             if on_progress:
                 progress = {
                     "checkedAt": _now().isoformat(timespec="seconds"),
+                    **shipment_period,
                     "summary": list(channel_results),
                     "items": list(result_items.values()),
                     "intranetQuerySuccess": intranet_query_error is None,
@@ -529,6 +540,7 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
     status = "succeeded" if success_count == len(CHANNELS) and intranet_query_error is None else "partial" if success_count else "failed"
     return {
         "checkedAt": _now().isoformat(timespec="seconds"),
+        **shipment_period,
         "summary": channel_results,
         "items": list(result_items.values()),
         "intranetQuerySuccess": intranet_query_error is None,
