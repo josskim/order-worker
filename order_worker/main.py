@@ -30,6 +30,7 @@ from order_worker.sites import (
     sister_invoice,
     specialoffer,
     specialoffer_invoice,
+    unshipped_list,
 )
 from order_worker.sites.invoice_utils import mark_invoice_uploaded
 
@@ -557,6 +558,15 @@ async def run_job_command(task: str) -> int:
                 should_cancel=should_cancel,
             )
             details["invoice_type"] = invoice_type
+        elif task == "unshipped-list":
+            def report_unshipped_progress(result: dict) -> None:
+                try:
+                    update_job_progress(job_id=job_id, task=task, result=result)
+                except Exception:
+                    print("PROGRESS: [job] 미출고리스트 진행 상태 기록 실패")
+
+            details.update(await unshipped_list.run(on_progress=report_unshipped_progress))
+            exit_code = 0 if details.get("status") in {"succeeded", "partial"} else 1
         elif task == "product-status":
             request = ((claim.job or {}).get("result") or {}).get("request") or {}
             action = str(request.get("action") or "")
@@ -676,7 +686,7 @@ def build_parser() -> argparse.ArgumentParser:
     job_parser = subparsers.add_parser("run-job", help="Run a DB-claimed Railway manual job")
     job_parser.add_argument(
         "--task",
-        choices=["collect", "invoices", "invoices-real", "invoices-fake", "product-status", "product-registration", "product-edit"],
+        choices=["collect", "invoices", "invoices-real", "invoices-fake", "unshipped-list", "product-status", "product-registration", "product-edit"],
         required=True,
     )
     status_parser = subparsers.add_parser("product-status", help="Update a vendor product or option sales status")

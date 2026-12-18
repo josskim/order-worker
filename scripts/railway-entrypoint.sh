@@ -30,6 +30,9 @@ case "$task" in
   invoices-job)
     exec python -m order_worker.main run-job --task "${ORDER_WORKER_JOB_TASK:-invoices}"
     ;;
+  unshipped-list-job)
+    exec python -m order_worker.main run-job --task unshipped-list
+    ;;
   custom)
     if [ -z "${ORDER_WORKER_COMMAND:-}" ]; then
       echo "ORDER_WORKER_COMMAND is required when ORDER_WORKER_TASK=custom" >&2

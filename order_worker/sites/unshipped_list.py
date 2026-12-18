@@ -1,0 +1,461 @@
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta
+from typing import Any, Callable
+from zoneinfo import ZoneInfo
+
+from playwright.async_api import Page, async_playwright
+
+from order_worker import config
+from order_worker.database_transport import connection
+from order_worker.sites import (
+    domeggook_invoice,
+    domesin_invoice,
+    onchannel_invoice,
+    ownerclan_invoice,
+    specialoffer_invoice,
+)
+
+
+KST = ZoneInfo("Asia/Seoul")
+CHANNELS = (
+    ("ownerclan", "오너클랜"),
+    ("Fownerclan", "F오너클랜"),
+    ("onch3", "온채널"),
+    ("Fonch3", "F온채널"),
+    ("domeggook", "도매꾹"),
+    ("Fdomeggook", "F도매꾹"),
+    ("special", "스페셜오퍼"),
+    ("domegod", "도매의신"),
+)
+
+ORDER_HEADER = re.compile(r"주문\s*(번호|코드|no)|order\s*(id|no)", re.IGNORECASE)
+ORDER_DATE_HEADER = re.compile(r"(주문|결제).*(일시|일자|일|date)|^(일자|일시|date)$", re.IGNORECASE)
+STATUS_HEADER = re.compile(r"(배송|주문|진행|처리)\s*상태|상태", re.IGNORECASE)
+SHIPPED_STATUS = re.compile(
+    r"송장\s*(등록|입력|출력)|운송장|배송\s*(중|완료)|출고\s*(완료|완료)|발송\s*완료|취소|반품|환불|반송",
+    re.IGNORECASE,
+)
+class ChannelLoginError(RuntimeError):
+    pass
+
+
+class ChannelQueryError(RuntimeError):
+    pass
+
+
+def _now() -> datetime:
+    return datetime.now(KST)
+
+
+def _format_datetime(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return value
+    if not isinstance(value, datetime):
+        return str(value)
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=KST)
+    else:
+        value = value.astimezone(KST)
+    return value.isoformat(timespec="seconds")
+
+
+def _image_url(image_file: str | None, image_type: str | None, product_code: str | None) -> str | None:
+    if not image_file or not image_type or not product_code:
+        return None
+    if image_type == "image1":
+        folder = "intra_product"
+    elif image_type == "image2":
+        folder = "intra_image"
+    else:
+        return None
+    return f"https://image.prahashop.shop/{folder}/{product_code}/{image_file}"
+
+
+def _load_recent_delivered_orders(start_at: datetime, end_at: datetime) -> list[dict[str, Any]]:
+    sites = [site for site, _ in CHANNELS]
+    with connection() as database:
+        rows = database.execute(
+            """
+            SELECT
+                o.id, o.site, o.buyer, o.buyer_phone, o.order_name, o.order_option,
+                o.order_ea, o.order_num1, o.order_num2, o.gls_num, o.gls_name,
+                o.gls_date, o.order_date, p.p_num,
+                image.image_url, image.image_type
+            FROM intra_orders AS o
+            LEFT JOIN intra_products AS p ON p.id = o.product_id
+            LEFT JOIN LATERAL (
+                SELECT image_url, image_type
+                FROM intra_product_images
+                WHERE product_id = o.product_id
+                ORDER BY
+                    CASE image_type WHEN 'image1' THEN 0 WHEN 'image2' THEN 1 ELSE 2 END,
+                    COALESCE(sort_order, 0), id
+                LIMIT 1
+            ) AS image ON TRUE
+            WHERE o.site = ANY(%s)
+              AND o.stat = '배송완료'
+              AND o.order_date >= %s
+              AND o.order_date < %s
+            ORDER BY o.gls_date DESC NULLS LAST, o.id DESC
+            """,
+            (sites, start_at.replace(tzinfo=None), end_at.replace(tzinfo=None)),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _normalized(value: Any) -> str:
+    return re.sub(r"[^0-9A-Za-z가-힣]", "", str(value or "")).casefold()
+
+
+def _has_order_key(value: str, key: str) -> bool:
+    if _normalized(value) == _normalized(key):
+        return True
+    if not key:
+        return False
+    return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])", value, re.IGNORECASE))
+
+
+def _record_values(record: dict[str, Any]) -> list[str]:
+    values = [str(value or "") for value in record.get("cells", [])]
+    values.extend(str(value or "") for value in record.get("attributes", []))
+    values.extend(str(value or "") for value in record.get("links", []))
+    if not values:
+        values.append(str(record.get("text") or ""))
+    return [value for value in values if value]
+
+
+def _matches_order(record: dict[str, Any], order: dict[str, Any]) -> bool:
+    values = _record_values(record)
+    headers = [str(header or "") for header in record.get("headers", [])]
+    order_indexes = [index for index, header in enumerate(headers) if ORDER_HEADER.search(header)]
+    selected_values = [
+        str(record.get("cells", [])[index] or "")
+        for index in order_indexes
+        if index < len(record.get("cells", []))
+    ]
+    if not selected_values:
+        selected_values = values
+
+    keys = [str(order.get("order_num1") or ""), str(order.get("order_num2") or "")]
+    for key in filter(None, keys):
+        if any(_has_order_key(value, key) for value in selected_values):
+            return True
+    return False
+
+
+def _record_is_unshipped(record: dict[str, Any]) -> bool:
+    headers = [str(header or "") for header in record.get("headers", [])]
+    cells = [str(cell or "") for cell in record.get("cells", [])]
+    status_indexes = [index for index, header in enumerate(headers) if STATUS_HEADER.search(header)]
+    status_values = [cells[index] for index in status_indexes if index < len(cells)]
+    return not any(SHIPPED_STATUS.search(value) for value in status_values)
+
+
+def _channel_order_date(record: dict[str, Any]) -> str | None:
+    headers = [str(header or "") for header in record.get("headers", [])]
+    cells = [str(cell or "") for cell in record.get("cells", [])]
+    date_pattern = re.compile(
+        r"(?P<year>\d{2,4})[./-](?P<month>\d{1,2})[./-](?P<day>\d{1,2})(?:\s+(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?)?"
+    )
+    for index, header in enumerate(headers):
+        if index >= len(cells) or not ORDER_DATE_HEADER.search(header):
+            continue
+        match = date_pattern.search(cells[index])
+        if not match:
+            continue
+        year = int(match.group("year"))
+        if year < 100:
+            year += 2000
+        try:
+            date = datetime(
+                year,
+                int(match.group("month")),
+                int(match.group("day")),
+                int(match.group("hour") or 0),
+                int(match.group("minute") or 0),
+                int(match.group("second") or 0),
+                tzinfo=KST,
+            )
+        except ValueError:
+            continue
+        return date.isoformat(timespec="seconds")
+    return None
+
+
+def _matched_orders(
+    site: str,
+    records: list[dict[str, Any]],
+    orders: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    matched: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+    for record in records:
+        if not _record_is_unshipped(record):
+            continue
+        for order in orders:
+            if order.get("site") == site and _matches_order(record, order):
+                matched[int(order["id"])] = (order, record)
+    return [matched[key] for key in sorted(matched)]
+
+
+def _serialize_order(order: dict[str, Any], site_label: str) -> dict[str, Any]:
+    shipped_at = order.get("gls_date") or order.get("order_date")
+    product_code = str(order.get("p_num") or "")
+    return {
+        "id": int(order["id"]),
+        "siteCode": str(order.get("site") or ""),
+        "site": site_label,
+        "buyer": str(order.get("buyer") or ""),
+        "phone": str(order.get("buyer_phone") or ""),
+        "productName": str(order.get("order_name") or ""),
+        "option": str(order.get("order_option") or ""),
+        "quantity": int(order.get("order_ea") or 0),
+        "imageUrl": _image_url(
+            str(order.get("image_url") or "") or None,
+            str(order.get("image_type") or "") or None,
+            product_code or None,
+        ),
+        "channelOrderNumber": str(order.get("order_num1") or order.get("order_num2") or ""),
+        "invoiceNumber": str(order.get("gls_num") or ""),
+        "carrier": str(order.get("gls_name") or ""),
+        "orderDate": _format_datetime(order.get("order_date")),
+        "shippedAt": _format_datetime(shipped_at),
+    }
+
+
+EXTRACT_ROWS_SCRIPT = """() => {
+  const text = element => (element?.innerText || element?.textContent || '').replace(/\\s+/g, ' ').trim();
+  const rows = [];
+  let hasOrderTable = false;
+  for (const table of Array.from(document.querySelectorAll('table'))) {
+    const headerRow = table.querySelector('thead tr') || Array.from(table.querySelectorAll('tr')).find(row => row.querySelector('th'));
+    const headers = headerRow ? Array.from(headerRow.querySelectorAll('th,td')).map(text) : [];
+    if (headers.some(value => /주문\\s*(번호|코드|no)|order\\s*(id|no)/i.test(value))) hasOrderTable = true;
+    for (const row of Array.from(table.querySelectorAll('tbody tr'))) {
+      const cells = Array.from(row.querySelectorAll(':scope > td, :scope > th')).map(text);
+      if (cells.length < 2 || !text(row)) continue;
+      const rect = row.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      rows.push({
+        headers,
+        cells,
+        text: text(row),
+        attributes: Array.from(row.attributes).filter(attribute => attribute.name.startsWith('data-')).map(attribute => attribute.value),
+        links: Array.from(row.querySelectorAll('a')).map(anchor => anchor.href),
+      });
+    }
+  }
+  for (const row of Array.from(document.querySelectorAll('[role="row"]'))) {
+    if (row.closest('table')) continue;
+    const cells = Array.from(row.querySelectorAll('[role="cell"], [role="gridcell"]')).map(text);
+    if (cells.length < 2 || !text(row)) continue;
+    const rect = row.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) continue;
+    const grid = row.closest('[role="grid"], [role="table"]');
+    const headers = Array.from(grid?.querySelectorAll('[role="columnheader"]') || []).map(text);
+    if (headers.some(value => /주문\\s*(번호|코드|no)|order\\s*(id|no)/i.test(value))) hasOrderTable = true;
+    rows.push({ headers, cells, text: text(row), attributes: [], links: [] });
+  }
+  const bodyText = text(document.body);
+  const emptyMessage = /(조회|검색).*(없|0건)|주문.*없|데이터가 없습니다/i.test(bodyText);
+  return { rows, hasOrderTable, emptyMessage };
+}"""
+
+
+async def _extract_page(page: Page) -> dict[str, Any]:
+    combined: dict[str, Any] = {"rows": [], "hasOrderTable": False, "emptyMessage": False}
+    for frame in page.frames:
+        try:
+            result = await frame.evaluate(EXTRACT_ROWS_SCRIPT)
+        except Exception:
+            continue
+        combined["rows"].extend(result.get("rows") or [])
+        combined["hasOrderTable"] = combined["hasOrderTable"] or bool(result.get("hasOrderTable"))
+        combined["emptyMessage"] = combined["emptyMessage"] or bool(result.get("emptyMessage"))
+    return combined
+
+
+async def _open(page: Page, url: str) -> dict[str, Any]:
+    await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+    try:
+        await page.wait_for_load_state("networkidle", timeout=8000)
+    except Exception:
+        pass
+    await page.wait_for_timeout(700)
+    return await _extract_page(page)
+
+
+async def _login(page: Page, site: str) -> None:
+    try:
+        if site in ownerclan_invoice.ACCOUNTS:
+            user_id, password, label = ownerclan_invoice.ACCOUNTS[site]
+            await ownerclan_invoice.login(page, user_id, password, label)
+        elif site in onchannel_invoice.ACCOUNTS:
+            user_id, password, label = onchannel_invoice.ACCOUNTS[site]
+            await onchannel_invoice.login(page, user_id, password, label)
+        elif site in domeggook_invoice.ACCOUNTS:
+            user_id, password, label = domeggook_invoice.ACCOUNTS[site]
+            await domeggook_invoice.login(page, user_id, password, label)
+        elif site == "special":
+            await specialoffer_invoice.login(page)
+        elif site == "domegod":
+            await domesin_invoice.login(page)
+        else:
+            raise ChannelLoginError("로그인 설정을 찾지 못했습니다.")
+    except ChannelLoginError:
+        raise
+    except Exception:
+        raise ChannelLoginError("로그인 실패") from None
+
+    current_url = page.url.casefold()
+    if any(token in current_url for token in ("login", "loginform", "login.html")):
+        raise ChannelLoginError("로그인 실패")
+    try:
+        if await page.locator('input[type="password"]:visible').count():
+            raise ChannelLoginError("로그인 실패")
+    except ChannelLoginError:
+        raise
+    except Exception:
+        pass
+
+
+async def _query_site(page: Page, site: str) -> tuple[list[dict[str, Any]], bool]:
+    results: list[dict[str, Any]] = []
+    routes: list[str] = []
+    if site in ownerclan_invoice.ACCOUNTS:
+        routes = ["https://ownerclan.com/vender/order_list.php"]
+    elif site in onchannel_invoice.ACCOUNTS:
+        routes = [
+            "https://www.onch3.co.kr/supplier/orders.php",
+            "https://www.onch3.co.kr/supplier/orders.php?state=preparing",
+        ]
+    elif site in domeggook_invoice.ACCOUNTS:
+        try:
+            await page.locator("#rightMenu > li:nth-child(6) > a").click(timeout=12000)
+            await page.wait_for_load_state("domcontentloaded", timeout=20000)
+            await page.locator("#orderStatusZone > div.pContent > div.halfZone.pLeft > ul > li:nth-child(2)").click(timeout=12000)
+            await page.wait_for_load_state("domcontentloaded", timeout=20000)
+            await page.wait_for_timeout(700)
+            result = await _extract_page(page)
+            if not result["rows"] and not result["emptyMessage"]:
+                raise ChannelQueryError("조회 실패")
+            return result["rows"], False
+        except ChannelQueryError:
+            raise
+        except Exception:
+            raise ChannelQueryError("조회 실패") from None
+    elif site == "special":
+        routes = [
+            "https://specialoffer.kr/mypage/page.php?code=seller_odr_2",
+            "https://specialoffer.kr/mypage/page.php?code=seller_odr_3",
+        ]
+    elif site == "domegod":
+        routes = [
+            "https://www.domesin.com/scm/M_order/list.html",
+            "https://www.domesin.com/scm/M_order/list.html?o_status=1",
+        ]
+
+    succeeded_routes = 0
+    failed_routes = 0
+    for route in routes:
+        try:
+            result = await _open(page, route)
+            if not result["rows"] and not result["emptyMessage"]:
+                failed_routes += 1
+                continue
+            succeeded_routes += 1
+            results.extend(result["rows"])
+        except Exception:
+            failed_routes += 1
+    if succeeded_routes == 0:
+        raise ChannelQueryError("조회 실패")
+
+    deduplicated: dict[tuple[str, ...], dict[str, Any]] = {}
+    for record in results:
+        key = tuple(_normalized(value) for value in record.get("cells", []))
+        if key and any(key):
+            deduplicated[key] = record
+    # The second return value identifies a partial page failure so the UI does
+    # not report a channel as fully checked when one pending-order view failed.
+    return list(deduplicated.values()), failed_routes > 0
+
+
+def _make_item(order: dict[str, Any], label: str, record: dict[str, Any]) -> dict[str, Any]:
+    item = _serialize_order(order, label)
+    item["orderDate"] = _channel_order_date(record) or item["orderDate"]
+    return item
+
+
+async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
+    checked_at = _now()
+    start_at = checked_at - timedelta(days=14)
+    try:
+        internal_orders = _load_recent_delivered_orders(start_at, checked_at)
+    except Exception:
+        raise RuntimeError("인트라넷 주문 조회 실패") from None
+    channel_results: list[dict[str, Any]] = []
+    result_items: dict[int, dict[str, Any]] = {}
+
+    async with async_playwright() as playwright:
+        for site, label in CHANNELS:
+            channel_result: dict[str, Any] = {
+                "siteCode": site,
+                "site": label,
+                "success": False,
+                "orderCount": 0,
+            }
+            try:
+                browser = await playwright.chromium.launch(headless=config.HEADLESS)
+                context = await browser.new_context()
+                page = await context.new_page()
+                page.set_default_timeout(15000)
+                try:
+                    try:
+                        await _login(page, site)
+                    except Exception:
+                        channel_result["error"] = "로그인 실패"
+                    else:
+                        try:
+                            records, partially_failed = await _query_site(page, site)
+                            channel_result["success"] = not partially_failed
+                            if partially_failed:
+                                channel_result["error"] = "일부 주문 상태 조회 실패"
+                            channel_result["orderCount"] = len(records)
+                            if channel_result["success"] or records:
+                                for order, record in _matched_orders(site, records, internal_orders):
+                                    result_items[int(order["id"])] = _make_item(order, label, record)
+                        except Exception:
+                            channel_result["error"] = "조회 실패"
+                finally:
+                    await context.close()
+                    await browser.close()
+            except Exception:
+                channel_result["error"] = "조회 실패"
+
+            channel_results.append(channel_result)
+            if on_progress:
+                progress = {
+                    "checkedAt": _now().isoformat(timespec="seconds"),
+                    "summary": list(channel_results),
+                    "items": list(result_items.values()),
+                    "currentSite": CHANNELS[len(channel_results)][1] if len(channel_results) < len(CHANNELS) else None,
+                }
+                try:
+                    on_progress(progress)
+                except Exception:
+                    pass
+
+    success_count = sum(1 for result in channel_results if result["success"])
+    status = "succeeded" if success_count == len(CHANNELS) else "partial" if success_count else "failed"
+    return {
+        "checkedAt": _now().isoformat(timespec="seconds"),
+        "summary": channel_results,
+        "items": list(result_items.values()),
+        "status": status,
+    }
