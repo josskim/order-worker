@@ -391,6 +391,42 @@ async def _open(page: Page, url: str, site: str) -> dict[str, Any]:
     return await _extract_page(page)
 
 
+async def _login_specialoffer_readonly(page: Page) -> None:
+    try:
+        await specialoffer_invoice.goto_with_retry(page, SPECIALOFFER_LOGIN_URL)
+    except Exception:
+        raise ChannelLoginError("로그인 페이지 이동 실패") from None
+
+    try:
+        await page.locator("#login_id").wait_for(state="visible", timeout=20000)
+    except Exception:
+        raise ChannelLoginError("로그인 화면을 확인하지 못했습니다.") from None
+
+    try:
+        await page.fill("#login_id", specialoffer_invoice.USER_ID)
+        await page.fill("#login_pw", specialoffer_invoice.PASSWORD)
+        await page.click("#login_fld > dl > dd:nth-child(5) > button", no_wait_after=True)
+    except Exception:
+        raise ChannelLoginError("로그인 양식 처리 실패") from None
+
+    try:
+        await page.wait_for_url(
+            lambda url: "/bbs/login.php" not in url,
+            wait_until="domcontentloaded",
+            timeout=60000,
+        )
+    except PlaywrightError:
+        if "/bbs/login.php" in page.url:
+            raise ChannelLoginError("로그인 후 페이지 이동을 확인하지 못했습니다.") from None
+
+    try:
+        await specialoffer_invoice.goto_with_retry(page, SPECIALOFFER_HOME_URL)
+    except Exception:
+        raise ChannelLoginError("로그인 후 첫 페이지 이동 실패") from None
+    await _raise_if_login_page(page, "special")
+    await specialoffer_invoice.close_popup(page)
+
+
 async def _login(page: Page, site: str) -> None:
     try:
         if site in ownerclan_invoice.ACCOUNTS:
@@ -403,26 +439,9 @@ async def _login(page: Page, site: str) -> None:
             user_id, password, label = domeggook_invoice.ACCOUNTS[site]
             await domeggook_invoice.login(page, user_id, password, label, validate_login_url=False)
         elif site == "special":
-            await specialoffer_invoice.goto_with_retry(page, SPECIALOFFER_LOGIN_URL)
-            await page.locator("#login_id").wait_for(state="visible", timeout=20000)
-            await page.fill("#login_id", specialoffer_invoice.USER_ID)
-            await page.fill("#login_pw", specialoffer_invoice.PASSWORD)
-            await page.click("#login_fld > dl > dd:nth-child(5) > button", no_wait_after=True)
-            try:
-                await page.wait_for_url(
-                    lambda url: "/bbs/login.php" not in url,
-                    wait_until="domcontentloaded",
-                    timeout=60000,
-                )
-            except PlaywrightError:
-                if "/bbs/login.php" in page.url:
-                    raise ChannelLoginError("로그인 후 페이지 이동을 확인하지 못했습니다.") from None
-
             # Match the collection worker's authenticated landing-page flow
             # without running its order-state-changing actions.
-            await specialoffer_invoice.goto_with_retry(page, SPECIALOFFER_HOME_URL)
-            await _raise_if_login_page(page, site)
-            await specialoffer_invoice.close_popup(page)
+            await _login_specialoffer_readonly(page)
         elif site == "domegod":
             await domesin_invoice.login(page)
         else:
@@ -541,6 +560,8 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
                 try:
                     try:
                         await _login(page, site)
+                    except ChannelLoginError as exc:
+                        channel_result["error"] = str(exc) or "로그인 실패"
                     except Exception:
                         channel_result["error"] = "로그인 실패"
                     else:
