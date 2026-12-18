@@ -8,25 +8,28 @@ from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError, a
 
 from order_worker import config
 from order_worker.sites.invoice_utils import download_invoice_export_with_count
+from order_worker.sites.specialoffer import PASSWORD, USER_ID, goto_with_retry
 
 
 SITE_CODE = "special"
 LABEL = "스페셜오퍼"
-USER_ID = "jupraha"
-PASSWORD = "hare2580@@"
 
 
 async def login(page: Page, *, validate_login_url: bool = True) -> None:
     print(f"PROGRESS: [{LABEL}] 로그인 중...")
-    await page.goto("https://specialoffer.kr/bbs/login.php", wait_until="domcontentloaded", timeout=45000)
+    await goto_with_retry(page, "https://specialoffer.kr/bbs/login.php")
     await page.locator("#login_id").wait_for(state="visible", timeout=20000)
     await page.fill("#login_id", USER_ID)
     await page.fill("#login_pw", PASSWORD)
     try:
-        async with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
-            await page.click("#login_fld > dl > dd:nth-child(5) > button")
+        await page.click("#login_fld > dl > dd:nth-child(5) > button", no_wait_after=True)
+        await page.wait_for_url(
+            lambda url: "/bbs/login.php" not in url,
+            wait_until="domcontentloaded",
+            timeout=30000,
+        )
     except PlaywrightTimeoutError:
-        # 로그인 요청이 XHR/스크립트 리다이렉트로 끝날 수 있다.
+        # Login can finish through an XHR or script-driven redirect.
         pass
     if validate_login_url and "/bbs/login.php" in page.url and await page.locator("#login_id").is_visible():
         raise RuntimeError("스페셜오퍼 로그인 후에도 로그인 화면에 머물러 있습니다.")
