@@ -3,6 +3,7 @@
 """
 import asyncio
 import os
+from urllib.parse import urlsplit
 from playwright.async_api import Error as PlaywrightError, Page, async_playwright
 from order_worker import config
 from order_worker.sites.utils import DOWNLOAD_DIR, upload_to_intranet
@@ -14,6 +15,24 @@ PASSWORD = "hare2580@@"
 NAVIGATION_TIMEOUT_MS = 60000
 NAVIGATION_ATTEMPTS = 2
 EXCEL_DOWNLOAD_SELECTOR = 'a[href*="seller_odr_excel.php?code=seller_odr_3"]'
+
+
+async def _login_form_ready_after_navigation_timeout(page: Page, url: str) -> bool:
+    requested = urlsplit(url)
+    if requested.hostname != "specialoffer.kr" or requested.path.rstrip("/") != "/bbs/login.php":
+        return False
+
+    current_url = getattr(page, "url", "")
+    if not isinstance(current_url, str):
+        return False
+    current = urlsplit(current_url)
+    if current.hostname != "specialoffer.kr" or current.path.rstrip("/") != "/bbs/login.php":
+        return False
+
+    try:
+        return await page.locator("#login_id").is_visible()
+    except Exception:
+        return False
 
 
 async def goto_with_retry(
@@ -32,6 +51,9 @@ async def goto_with_retry(
             return
         except PlaywrightError as exc:
             last_error = exc
+            if await _login_form_ready_after_navigation_timeout(page, url):
+                print(f"  [{LABEL}] DOMContentLoaded 대기 시간 초과 후 로그인 양식 확인 완료")
+                return
             if attempt >= attempts:
                 raise
             print(f"  [{LABEL}] 페이지 이동 재시도 {attempt}/{attempts}: {url}")

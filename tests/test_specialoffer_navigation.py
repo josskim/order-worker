@@ -32,6 +32,23 @@ class SpecialofferNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page.goto.await_count, 2)
         page.wait_for_timeout.assert_awaited_once_with(1000)
 
+    async def test_accepts_visible_login_form_when_document_ready_wait_times_out(self) -> None:
+        page = AsyncMock()
+        page.goto.side_effect = PlaywrightError("DOMContentLoaded timeout")
+        page.url = "https://specialoffer.kr/bbs/login.php"
+        login_id = Mock()
+        login_id.is_visible = AsyncMock(return_value=True)
+        page.locator = Mock(return_value=login_id)
+
+        await goto_with_retry(
+            page,
+            "https://specialoffer.kr/bbs/login.php",
+            attempts=1,
+        )
+
+        page.goto.assert_awaited_once()
+        page.wait_for_timeout.assert_not_awaited()
+
     async def test_selects_visible_button_from_responsive_duplicates(self) -> None:
         hidden = Mock()
         hidden.is_visible = AsyncMock(return_value=False)
