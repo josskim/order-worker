@@ -377,9 +377,22 @@ async def _raise_if_login_page(page: Page, site: str) -> None:
         raise ChannelLoginError("로그인 화면으로 되돌아왔습니다.")
 
 
+async def _goto_specialoffer_readonly(page: Page, url: str) -> None:
+    await page.goto(
+        url,
+        wait_until="commit",
+        timeout=specialoffer.NAVIGATION_TIMEOUT_MS,
+    )
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=15000)
+    except PlaywrightError:
+        # Core pages can be usable while a third-party resource blocks DOMContentLoaded.
+        pass
+
+
 async def _open(page: Page, url: str, site: str) -> dict[str, Any]:
     if site == "special":
-        await specialoffer_invoice.goto_with_retry(page, url)
+        await _goto_specialoffer_readonly(page, url)
     else:
         await page.goto(url, wait_until="domcontentloaded", timeout=45000)
     await _raise_if_login_page(page, site)
@@ -394,7 +407,7 @@ async def _open(page: Page, url: str, site: str) -> dict[str, Any]:
 
 async def _login_specialoffer_readonly(page: Page) -> None:
     try:
-        await specialoffer_invoice.goto_with_retry(page, SPECIALOFFER_LOGIN_URL)
+        await _goto_specialoffer_readonly(page, SPECIALOFFER_LOGIN_URL)
     except Exception as exc:
         raise ChannelLoginError(f"로그인 페이지 이동 실패 ({type(exc).__name__})") from None
 
@@ -421,7 +434,7 @@ async def _login_specialoffer_readonly(page: Page) -> None:
             raise ChannelLoginError("로그인 후 페이지 이동을 확인하지 못했습니다.") from None
 
     try:
-        await specialoffer_invoice.goto_with_retry(page, SPECIALOFFER_HOME_URL)
+        await _goto_specialoffer_readonly(page, SPECIALOFFER_HOME_URL)
     except Exception:
         raise ChannelLoginError("로그인 후 첫 페이지 이동 실패") from None
     await _raise_if_login_page(page, "special")

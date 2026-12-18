@@ -54,6 +54,12 @@ def test_specialoffer_login_rejects_staying_on_login_page(monkeypatch):
     class Page:
         url = unshipped_list.SPECIALOFFER_LOGIN_URL
 
+        async def goto(self, _url, **_kwargs):
+            return None
+
+        async def wait_for_load_state(self, *_args, **_kwargs):
+            return None
+
         def locator(self, _selector):
             return Locator()
 
@@ -66,25 +72,36 @@ def test_specialoffer_login_rejects_staying_on_login_page(monkeypatch):
         async def wait_for_url(self, *_args, **_kwargs):
             raise unshipped_list.PlaywrightError("navigation timeout")
 
-    async def goto_with_retry(_page, _url):
-        return None
-
     monkeypatch.setattr(unshipped_list.specialoffer_invoice, "USER_ID", "test-user")
     monkeypatch.setattr(unshipped_list.specialoffer_invoice, "PASSWORD", "test-password")
-    monkeypatch.setattr(unshipped_list.specialoffer_invoice, "goto_with_retry", goto_with_retry)
 
     with pytest.raises(unshipped_list.ChannelLoginError, match="로그인 후 페이지 이동"):
         asyncio.run(unshipped_list._login(Page(), "special"))
 
 
-def test_specialoffer_login_reports_navigation_exception_type_only(monkeypatch):
-    async def fail_navigation(_page, _url):
-        raise unshipped_list.PlaywrightError("navigation failed")
-
-    monkeypatch.setattr(unshipped_list.specialoffer_invoice, "goto_with_retry", fail_navigation)
+def test_specialoffer_login_reports_navigation_exception_type_only():
+    class Page:
+        async def goto(self, _url, **_kwargs):
+            raise unshipped_list.PlaywrightError("navigation failed")
 
     with pytest.raises(unshipped_list.ChannelLoginError, match=r"로그인 페이지 이동 실패 \(Error\)"):
-        asyncio.run(unshipped_list._login(object(), "special"))
+        asyncio.run(unshipped_list._login(Page(), "special"))
+
+
+def test_specialoffer_readonly_navigation_accepts_commit_when_domcontentloaded_times_out():
+    class Page:
+        calls = []
+
+        async def goto(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+
+        async def wait_for_load_state(self, *_args, **_kwargs):
+            raise unshipped_list.PlaywrightError("DOMContentLoaded timeout")
+
+    page = Page()
+    asyncio.run(unshipped_list._goto_specialoffer_readonly(page, unshipped_list.SPECIALOFFER_LOGIN_URL))
+
+    assert page.calls[0][1]["wait_until"] == "commit"
 
 
 @pytest.mark.parametrize(
@@ -202,6 +219,13 @@ def test_specialoffer_login_uses_collection_landing_flow_without_order_actions(m
     class Page:
         url = ""
 
+        async def goto(self, url, **_kwargs):
+            navigations.append(url)
+            self.url = url
+
+        async def wait_for_load_state(self, *_args, **_kwargs):
+            return None
+
         def locator(self, _selector):
             return Locator()
 
@@ -219,16 +243,11 @@ def test_specialoffer_login_uses_collection_landing_flow_without_order_actions(m
     navigations = []
     popup_closes = []
 
-    async def goto_with_retry(_page, url):
-        navigations.append(url)
-        _page.url = url
-
     async def close_popup(_page):
         popup_closes.append(True)
 
     monkeypatch.setattr(unshipped_list.specialoffer_invoice, "USER_ID", "test-user")
     monkeypatch.setattr(unshipped_list.specialoffer_invoice, "PASSWORD", "test-password")
-    monkeypatch.setattr(unshipped_list.specialoffer_invoice, "goto_with_retry", goto_with_retry)
     monkeypatch.setattr(unshipped_list.specialoffer_invoice, "close_popup", close_popup)
 
     asyncio.run(unshipped_list._login(page, "special"))
