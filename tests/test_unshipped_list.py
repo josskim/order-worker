@@ -77,6 +77,16 @@ def test_specialoffer_login_rejects_staying_on_login_page(monkeypatch):
         asyncio.run(unshipped_list._login(Page(), "special"))
 
 
+def test_specialoffer_login_reports_navigation_exception_type_only(monkeypatch):
+    async def fail_navigation(_page, _url):
+        raise unshipped_list.PlaywrightError("navigation failed")
+
+    monkeypatch.setattr(unshipped_list.specialoffer_invoice, "goto_with_retry", fail_navigation)
+
+    with pytest.raises(unshipped_list.ChannelLoginError, match=r"로그인 페이지 이동 실패 \(Error\)"):
+        asyncio.run(unshipped_list._login(object(), "special"))
+
+
 @pytest.mark.parametrize(
     ("site", "login_url"),
     [
@@ -303,6 +313,9 @@ def test_internal_order_failure_does_not_stop_channel_queries(monkeypatch):
         def set_default_timeout(self, _timeout):
             return None
 
+        def set_default_navigation_timeout(self, _timeout):
+            return None
+
     class Context:
         async def new_page(self):
             return Page()
@@ -311,7 +324,7 @@ def test_internal_order_failure_does_not_stop_channel_queries(monkeypatch):
             return None
 
     class Browser:
-        async def new_context(self):
+        async def new_context(self, **_kwargs):
             return Context()
 
         async def close(self):

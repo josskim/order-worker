@@ -16,6 +16,7 @@ from order_worker.sites import (
     domesin_invoice,
     onchannel_invoice,
     ownerclan_invoice,
+    specialoffer,
     specialoffer_invoice,
 )
 
@@ -394,8 +395,8 @@ async def _open(page: Page, url: str, site: str) -> dict[str, Any]:
 async def _login_specialoffer_readonly(page: Page) -> None:
     try:
         await specialoffer_invoice.goto_with_retry(page, SPECIALOFFER_LOGIN_URL)
-    except Exception:
-        raise ChannelLoginError("로그인 페이지 이동 실패") from None
+    except Exception as exc:
+        raise ChannelLoginError(f"로그인 페이지 이동 실패 ({type(exc).__name__})") from None
 
     try:
         await page.locator("#login_id").wait_for(state="visible", timeout=20000)
@@ -554,9 +555,11 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
             }
             try:
                 browser = await playwright.chromium.launch(headless=config.HEADLESS)
-                context = await browser.new_context()
+                context = await browser.new_context(accept_downloads=site == "special")
                 page = await context.new_page()
                 page.set_default_timeout(15000)
+                if site == "special":
+                    page.set_default_navigation_timeout(specialoffer.NAVIGATION_TIMEOUT_MS)
                 try:
                     try:
                         await _login(page, site)
