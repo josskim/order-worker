@@ -5,7 +5,10 @@ import html
 import re
 from datetime import date, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+import xlrd
+import xlwt
 from playwright.async_api import Page, async_playwright
 
 from order_worker import config
@@ -18,6 +21,40 @@ USER_ID = "jupraha"
 PASSWORD = "hare2580@@"
 UPLOAD_URL = "https://www.domesin.com/scm/M_order/ship_excel_insert.html"
 RETRY_LOOKBACK_DAYS = 3
+INVOICE_HEADERS = ("주문코드", "택배사코드", "송장번호", "수취인")
+
+
+def prepare_upload_workbook(source: Path, target: Path) -> int:
+    """Write the vendor's BIFF8 template with text cells and its sheet name."""
+    book = xlrd.open_workbook(str(source), on_demand=True)
+    try:
+        sheet = book.sheet_by_name("dm_songupload")
+        if sheet.ncols != 4 or tuple(sheet.row_values(0)) != INVOICE_HEADERS:
+            raise RuntimeError("도매의신 송장 양식의 열 구성이 올바르지 않습니다.")
+        output = xlwt.Workbook(encoding="utf-8")
+        dest = output.add_sheet("dm_songupload")
+        style = xlwt.easyxf(num_format_str="@")
+        for column, label in enumerate(INVOICE_HEADERS):
+            dest.write(0, column, label)
+        count = 0
+        for row_index in range(1, sheet.nrows):
+            values = sheet.row_values(row_index)
+            if not any(values):
+                continue
+            if any(isinstance(values[i], (int, float)) and abs(values[i]) >= 10**15 for i in (0, 2)):
+                raise RuntimeError("도매의신 주문코드와 송장번호는 텍스트 형식이어야 합니다.")
+            cells = [str(int(v)) if isinstance(v, float) and v.is_integer() else str(v) for v in values]
+            if not cells[0].strip() or not cells[1].strip() or not cells[2].strip():
+                raise RuntimeError("도매의신 송장 양식에 주문코드 또는 송장 정보가 없습니다.")
+            count += 1
+            for column, value in enumerate(cells):
+                dest.write(count, column, value, style)
+        if not count:
+            raise RuntimeError("도매의신 송장 양식에 대상 주문이 없습니다.")
+        output.save(str(target))
+        return count
+    finally:
+        book.release_resources()
 
 
 async def login(page: Page) -> None:
@@ -218,27 +255,31 @@ async def run_one(export_type: str, start_date: str, end_date: str, preview: boo
         page = await context.new_page()
         dialog_messages: list[str] = []
         try:
-            await login(page)
-            await stage_invoice_file(page, file_path, dialog_messages)
-            await find_upload_button(page)
-            if preview:
-                print(f"PROGRESS: [{LABEL}] preview 모드: 업로드하기 클릭 전 중지")
-                return {
-                    "site": LABEL,
-                    "siteCode": SITE_CODE,
-                    "type": export_type,
-                    "success": True,
-                    "uploadedCount": 0,
-                    "confirmedCount": 0,
-                    "expectedCount": expected_count,
-                    "failedCount": 0,
-                    "message": "엑셀 파일 선택까지 완료했습니다.",
-                    "preview": True,
-                    "retryStartDate": retry_start_date,
-                    "retryEndDate": end_date,
-                }
-
-            result = await submit_upload(page, expected_count, dialog_messages)
+            with TemporaryDirectory(prefix="domesin-invoice-") as temp_dir:
+                upload_path = Path(temp_dir) / "dm_songupload.xls"
+                prepared_count = prepare_upload_workbook(file_path, upload_path)
+                if expected_count is not None and prepared_count != expected_count:
+                    raise RuntimeError("도매의신 송장 양식의 대상 건수가 일치하지 않습니다.")
+                await login(page)
+                await stage_invoice_file(page, upload_path, dialog_messages)
+                await find_upload_button(page)
+                if preview:
+                    print(f"PROGRESS: [{LABEL}] preview 모드: 업로드하기 클릭 전 중지")
+                    return {
+                        "site": LABEL,
+                        "siteCode": SITE_CODE,
+                        "type": export_type,
+                        "success": True,
+                        "uploadedCount": 0,
+                        "confirmedCount": 0,
+                        "expectedCount": prepared_count,
+                        "failedCount": 0,
+                        "message": "엑셀 파일 선택까지 완료했습니다.",
+                        "preview": True,
+                        "retryStartDate": retry_start_date,
+                        "retryEndDate": end_date,
+                    }
+                result = await submit_upload(page, prepared_count, dialog_messages)
             return {
                 "site": LABEL,
                 "siteCode": SITE_CODE,

@@ -1,11 +1,32 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from order_worker.sites.domesin_invoice import calculate_retry_start_date, parse_result
+import xlrd
+import xlwt
+
+from order_worker.sites.domesin_invoice import calculate_retry_start_date, parse_result, prepare_upload_workbook, INVOICE_HEADERS
 
 
 class DomesinInvoiceResultTests(unittest.TestCase):
+    def test_prepares_vendor_sheet_with_text_identifiers(self) -> None:
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "source.xls"
+            target = Path(directory) / "dm_songupload.xls"
+            book = xlwt.Workbook()
+            sheet = book.add_sheet("dm_songupload")
+            for column, value in enumerate(INVOICE_HEADERS):
+                sheet.write(0, column, value)
+            for column, value in enumerate(("20260101000000001", "10", "123456789012", "테스트")):
+                sheet.write(1, column, value)
+            book.save(str(source))
+            self.assertEqual(prepare_upload_workbook(source, target), 1)
+            result = xlrd.open_workbook(str(target)).sheet_by_name("dm_songupload")
+            self.assertEqual(result.row_values(1)[0], "20260101000000001")
+            self.assertEqual(result.cell_type(1, 0), xlrd.XL_CELL_TEXT)
+
     def test_requires_positive_confirmed_count(self) -> None:
         result = parse_result("송장엑셀등록", expected_count=1)
 
