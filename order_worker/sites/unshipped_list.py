@@ -431,7 +431,12 @@ async def _login_specialoffer_readonly(page: Page) -> None:
         )
     except PlaywrightError:
         if "/bbs/login.php" in page.url:
-            raise ChannelLoginError("로그인 후 페이지 이동을 확인하지 못했습니다.") from None
+            try:
+                login_form_visible = await page.locator("#login_id").is_visible()
+            except Exception:
+                login_form_visible = False
+            if login_form_visible:
+                raise ChannelLoginError("로그인 후 페이지 이동을 확인하지 못했습니다.") from None
 
     try:
         await _goto_specialoffer_readonly(page, SPECIALOFFER_HOME_URL)
