@@ -15,7 +15,14 @@ ACCOUNTS = {
 }
 
 
-async def login(page: Page, user_id: str, password: str, label: str) -> None:
+async def login(
+    page: Page,
+    user_id: str,
+    password: str,
+    label: str,
+    *,
+    validate_login_url: bool = True,
+) -> None:
     print(f"PROGRESS: [{label}] 로그인 중...")
     await page.goto("https://domeggook.com/ssl/member/mem_loginForm.php")
     await page.wait_for_load_state("domcontentloaded")
@@ -23,7 +30,7 @@ async def login(page: Page, user_id: str, password: str, label: str) -> None:
     await page.fill("#pwInput", password)
     await page.click("#formLogin > input.formSubmit")
     await page.wait_for_load_state("networkidle")
-    if "mem_loginForm" in page.url:
+    if validate_login_url and "mem_loginForm" in page.url:
         raise RuntimeError("로그인 실패")
 
 

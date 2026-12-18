@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 from typing import Any, Callable
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
@@ -30,6 +31,31 @@ CHANNELS = (
     ("special", "스페셜오퍼"),
     ("domegod", "도매의신"),
 )
+
+LOGIN_PAGE_PATHS = {
+    "ownerclan": "/vender/login.php",
+    "Fownerclan": "/vender/login.php",
+    "onch3": "/login/login_web.php",
+    "Fonch3": "/login/login_web.php",
+    "domeggook": "/ssl/member/mem_loginform.php",
+    "Fdomeggook": "/ssl/member/mem_loginform.php",
+    "special": "/bbs/login.php",
+    "domegod": "/scm/login.html",
+}
+
+LOGIN_FORM_FIELDS = {
+    "ownerclan": ('input[name="id"]', 'input[name="passwd"]'),
+    "Fownerclan": ('input[name="id"]', 'input[name="passwd"]'),
+    "onch3": ("#login-username, input[name='username']", "#login-password, input[name='password']"),
+    "Fonch3": ("#login-username, input[name='username']", "#login-password, input[name='password']"),
+    "domeggook": ("#idInput", "#pwInput"),
+    "Fdomeggook": ("#idInput", "#pwInput"),
+    "special": ("#login_id", "#login_pw"),
+    "domegod": (
+        "body > div > form > input[type=text]:nth-child(4)",
+        "body > div > form > input[type=password]:nth-child(5)",
+    ),
+}
 
 ORDER_HEADER = re.compile(r"주문\s*(번호|코드|no)|order\s*(id|no)", re.IGNORECASE)
 ORDER_DATE_HEADER = re.compile(r"(주문|결제).*(일시|일자|일|date)|^(일자|일시|date)$", re.IGNORECASE)
@@ -303,13 +329,35 @@ async def _extract_page(page: Page) -> dict[str, Any]:
     return combined
 
 
-async def _open(page: Page, url: str) -> dict[str, Any]:
+async def _is_login_page(page: Page, site: str) -> bool:
+    path = urlsplit(str(page.url)).path.casefold()
+    expected_login_path = LOGIN_PAGE_PATHS.get(site, "").casefold()
+    if expected_login_path and path == expected_login_path:
+        return True
+
+    fields = LOGIN_FORM_FIELDS.get(site, ())
+    if not fields:
+        return False
+    try:
+        return all([await page.locator(selector).first.is_visible() for selector in fields])
+    except Exception:
+        return False
+
+
+async def _raise_if_login_page(page: Page, site: str) -> None:
+    if await _is_login_page(page, site):
+        raise ChannelLoginError("로그인 화면으로 되돌아왔습니다.")
+
+
+async def _open(page: Page, url: str, site: str) -> dict[str, Any]:
     await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+    await _raise_if_login_page(page, site)
     try:
         await page.wait_for_load_state("networkidle", timeout=8000)
     except Exception:
         pass
     await page.wait_for_timeout(700)
+    await _raise_if_login_page(page, site)
     return await _extract_page(page)
 
 
@@ -323,9 +371,9 @@ async def _login(page: Page, site: str) -> None:
             await onchannel_invoice.login(page, user_id, password, label)
         elif site in domeggook_invoice.ACCOUNTS:
             user_id, password, label = domeggook_invoice.ACCOUNTS[site]
-            await domeggook_invoice.login(page, user_id, password, label)
+            await domeggook_invoice.login(page, user_id, password, label, validate_login_url=False)
         elif site == "special":
-            await specialoffer_invoice.login(page)
+            await specialoffer_invoice.login(page, validate_login_url=False)
         elif site == "domegod":
             await domesin_invoice.login(page)
         else:
@@ -335,16 +383,8 @@ async def _login(page: Page, site: str) -> None:
     except Exception:
         raise ChannelLoginError("로그인 실패") from None
 
-    current_url = page.url.casefold()
-    if any(token in current_url for token in ("login", "loginform", "login.html")):
-        raise ChannelLoginError("로그인 실패")
-    try:
-        if await page.locator('input[type="password"]:visible').count():
-            raise ChannelLoginError("로그인 실패")
-    except ChannelLoginError:
-        raise
-    except Exception:
-        pass
+    # Some channels keep the login URL after accepting the session. Verify the
+    # session only after navigating to a protected order page.
 
 
 async def _query_site(page: Page, site: str) -> tuple[list[dict[str, Any]], bool]:
@@ -361,8 +401,10 @@ async def _query_site(page: Page, site: str) -> tuple[list[dict[str, Any]], bool
         try:
             await page.locator("#rightMenu > li:nth-child(6) > a").click(timeout=12000)
             await page.wait_for_load_state("domcontentloaded", timeout=20000)
+            await _raise_if_login_page(page, site)
             await page.locator("#orderStatusZone > div.pContent > div.halfZone.pLeft > ul > li:nth-child(2)").click(timeout=12000)
             await page.wait_for_load_state("domcontentloaded", timeout=20000)
+            await _raise_if_login_page(page, site)
             await page.wait_for_timeout(700)
             result = await _extract_page(page)
             if not result["rows"] and not result["emptyMessage"]:
@@ -371,6 +413,8 @@ async def _query_site(page: Page, site: str) -> tuple[list[dict[str, Any]], bool
         except ChannelQueryError:
             raise
         except Exception:
+            if await _is_login_page(page, site):
+                raise ChannelLoginError("로그인 화면으로 되돌아왔습니다.") from None
             raise ChannelQueryError("조회 실패") from None
     elif site == "special":
         routes = [
@@ -387,12 +431,14 @@ async def _query_site(page: Page, site: str) -> tuple[list[dict[str, Any]], bool
     failed_routes = 0
     for route in routes:
         try:
-            result = await _open(page, route)
+            result = await _open(page, route, site)
             if not result["rows"] and not result["emptyMessage"]:
                 failed_routes += 1
                 continue
             succeeded_routes += 1
             results.extend(result["rows"])
+        except ChannelLoginError:
+            raise
         except Exception:
             failed_routes += 1
     if succeeded_routes == 0:
@@ -454,6 +500,8 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
                             if channel_result["success"] or records:
                                 for order, record in _matched_orders(site, records, internal_orders):
                                     result_items[int(order["id"])] = _make_item(order, label, record)
+                        except ChannelLoginError as exc:
+                            channel_result["error"] = str(exc) or "로그인 실패"
                         except Exception:
                             channel_result["error"] = "조회 실패"
                 finally:

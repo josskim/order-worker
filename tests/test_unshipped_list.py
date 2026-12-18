@@ -19,6 +19,65 @@ def test_unshipped_list_covers_eight_requested_channels():
     ]
 
 
+@pytest.mark.parametrize(
+    ("site", "login_url"),
+    [
+        ("ownerclan", "https://ownerclan.com/vender/login.php"),
+        ("domeggook", "https://domeggook.com/ssl/member/mem_loginForm.php"),
+        ("special", "https://specialoffer.kr/bbs/login.php"),
+    ],
+)
+def test_login_url_is_checked_after_protected_route_not_after_submit(monkeypatch, site, login_url):
+    class Page:
+        url = ""
+
+    async def login(page, *_args, **_kwargs):
+        page.url = login_url
+
+    if site == "ownerclan":
+        monkeypatch.setattr(unshipped_list.ownerclan_invoice, "login", login)
+    elif site == "domeggook":
+        monkeypatch.setattr(unshipped_list.domeggook_invoice, "login", login)
+    else:
+        monkeypatch.setattr(unshipped_list.specialoffer_invoice, "login", login)
+
+    page = Page()
+    asyncio.run(unshipped_list._login(page, site))
+
+    assert asyncio.run(unshipped_list._is_login_page(page, site))
+
+
+@pytest.mark.parametrize(
+    ("site", "login_url"),
+    [
+        ("ownerclan", "https://ownerclan.com/vender/login.php"),
+        ("Fownerclan", "https://ownerclan.com/vender/login.php"),
+        ("onch3", "https://www.onch3.co.kr/login/login_web.php"),
+        ("Fonch3", "https://www.onch3.co.kr/login/login_web.php"),
+        ("domeggook", "https://domeggook.com/ssl/member/mem_loginForm.php"),
+        ("Fdomeggook", "https://domeggook.com/ssl/member/mem_loginForm.php"),
+        ("special", "https://specialoffer.kr/bbs/login.php"),
+        ("domegod", "https://www.domesin.com/scm/login.html"),
+    ],
+)
+def test_recognizes_login_redirect_for_each_channel(site, login_url):
+    class Page:
+        url = login_url
+
+    assert asyncio.run(unshipped_list._is_login_page(Page(), site))
+
+
+def test_open_reports_a_login_redirect_after_protected_route_navigation():
+    class Page:
+        url = ""
+
+        async def goto(self, _url, **_kwargs):
+            self.url = "https://ownerclan.com/vender/login.php"
+
+    with pytest.raises(unshipped_list.ChannelLoginError, match="로그인 화면으로 되돌아왔습니다"):
+        asyncio.run(unshipped_list._open(Page(), "https://ownerclan.com/vender/order_list.php", "ownerclan"))
+
+
 def test_matches_order_number_from_order_number_columns():
     record = {
         "headers": ["주문번호", "상품명"],

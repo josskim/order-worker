@@ -16,7 +16,7 @@ USER_ID = "jupraha"
 PASSWORD = "hare2580@@"
 
 
-async def login(page: Page) -> None:
+async def login(page: Page, *, validate_login_url: bool = True) -> None:
     print(f"PROGRESS: [{LABEL}] 로그인 중...")
     await page.goto("https://specialoffer.kr/bbs/login.php", wait_until="domcontentloaded", timeout=45000)
     await page.locator("#login_id").wait_for(state="visible", timeout=20000)
@@ -26,9 +26,9 @@ async def login(page: Page) -> None:
         async with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
             await page.click("#login_fld > dl > dd:nth-child(5) > button")
     except PlaywrightTimeoutError:
-        # 로그인 요청이 XHR/스크립트 리다이렉트로 끝나는 경우도 있어 URL과 폼 상태로 확인한다.
+        # 로그인 요청이 XHR/스크립트 리다이렉트로 끝날 수 있다.
         pass
-    if "/bbs/login.php" in page.url and await page.locator("#login_id").is_visible():
+    if validate_login_url and "/bbs/login.php" in page.url and await page.locator("#login_id").is_visible():
         raise RuntimeError("스페셜오퍼 로그인 후에도 로그인 화면에 머물러 있습니다.")
 
 
