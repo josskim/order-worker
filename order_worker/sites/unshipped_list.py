@@ -407,7 +407,8 @@ async def _open(page: Page, url: str, site: str) -> dict[str, Any]:
 
 async def _login_specialoffer_readonly(page: Page) -> None:
     try:
-        await _goto_specialoffer_readonly(page, SPECIALOFFER_LOGIN_URL)
+        # Match the order collector's extended DOM-ready wait and transient retry.
+        await specialoffer.goto_with_retry(page, SPECIALOFFER_LOGIN_URL)
     except Exception as exc:
         raise ChannelLoginError(f"로그인 페이지 이동 실패 ({type(exc).__name__})") from None
 
