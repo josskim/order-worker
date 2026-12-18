@@ -1,3 +1,8 @@
+import asyncio
+from datetime import datetime
+
+import pytest
+
 from order_worker.sites import unshipped_list
 
 
@@ -64,3 +69,97 @@ def test_builds_product_image_url_using_existing_image_host_paths():
     assert unshipped_list._image_url("item.jpg", "image1", "P123") == "https://image.prahashop.shop/intra_product/P123/item.jpg"
     assert unshipped_list._image_url("detail.jpg", "image2", "P123") == "https://image.prahashop.shop/intra_image/P123/detail.jpg"
     assert unshipped_list._image_url("item.jpg", "other", "P123") is None
+
+
+def test_http_transport_loads_intranet_orders_through_worker_api(monkeypatch):
+    order = {"id": 1, "site": "Fdomeggook", "order_num1": "order-1"}
+    request = {}
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"success": True, "orders": [order]}
+
+    def fake_post(url, *, headers, json, timeout):
+        request.update({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        return Response()
+
+    monkeypatch.setattr(unshipped_list.config, "ORDER_WORKER_TRANSPORT", "http")
+    monkeypatch.setattr(unshipped_list.config, "INTRANET_JOB_API_URL", "https://intranet.example/api/order-worker/jobs/worker")
+    monkeypatch.setattr(unshipped_list.config, "ORDER_WORKER_RUN_HISTORY_TOKEN", "test-worker-token")
+    monkeypatch.setattr(unshipped_list.requests, "post", fake_post)
+    monkeypatch.setattr(unshipped_list, "connection", lambda **_: pytest.fail("HTTP transport must not open a direct database connection"))
+
+    start_at = datetime.fromisoformat("2026-12-04T10:00:00+09:00")
+    end_at = datetime.fromisoformat("2026-12-18T10:00:00+09:00")
+    orders = unshipped_list._load_recent_delivered_orders(start_at, end_at)
+
+    assert orders == [order]
+    assert request["url"].endswith("/jobs/worker")
+    assert request["headers"]["x-order-worker-token"] == "test-worker-token"
+    assert request["json"] == {
+        "action": "unshipped-orders",
+        "start_at": "2026-12-04T10:00:00+09:00",
+        "end_at": "2026-12-18T10:00:00+09:00",
+    }
+
+
+def test_internal_order_failure_does_not_stop_channel_queries(monkeypatch):
+    class Page:
+        def set_default_timeout(self, _timeout):
+            return None
+
+    class Context:
+        async def new_page(self):
+            return Page()
+
+        async def close(self):
+            return None
+
+    class Browser:
+        async def new_context(self):
+            return Context()
+
+        async def close(self):
+            return None
+
+    class Chromium:
+        async def launch(self, **_kwargs):
+            return Browser()
+
+    class Playwright:
+        chromium = Chromium()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    monkeypatch.setattr(unshipped_list, "async_playwright", Playwright)
+
+    def fail_internal_orders(_start_at, _end_at):
+        raise RuntimeError("internal query unavailable")
+
+    async def login(_page, _site):
+        return None
+
+    async def query_site(_page, site):
+        if site == "Fonch3":
+            raise unshipped_list.ChannelQueryError("channel query unavailable")
+        return [], False
+
+    monkeypatch.setattr(unshipped_list, "_load_recent_delivered_orders", fail_internal_orders)
+    monkeypatch.setattr(unshipped_list, "_login", login)
+    monkeypatch.setattr(unshipped_list, "_query_site", query_site)
+
+    result = asyncio.run(unshipped_list.run())
+
+    assert len(result["summary"]) == len(unshipped_list.CHANNELS)
+    assert sum(channel["success"] for channel in result["summary"]) == len(unshipped_list.CHANNELS) - 1
+    assert result["summary"][3]["error"] == "조회 실패"
+    assert result["intranetQuerySuccess"] is False
+    assert result["intranetQueryError"] == "인트라넷 주문 조회 실패"
+    assert result["status"] == "partial"

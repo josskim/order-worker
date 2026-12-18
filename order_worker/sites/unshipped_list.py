@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+import requests
 from playwright.async_api import Page, async_playwright
 
 from order_worker import config
@@ -80,34 +81,55 @@ def _image_url(image_file: str | None, image_type: str | None, product_code: str
 
 def _load_recent_delivered_orders(start_at: datetime, end_at: datetime) -> list[dict[str, Any]]:
     sites = [site for site, _ in CHANNELS]
-    with connection() as database:
-        rows = database.execute(
-            """
-            SELECT
-                o.id, o.site, o.buyer, o.buyer_phone, o.order_name, o.order_option,
-                o.order_ea, o.order_num1, o.order_num2, o.gls_num, o.gls_name,
-                o.gls_date, o.order_date, p.p_num,
-                image.image_url, image.image_type
-            FROM intra_orders AS o
-            LEFT JOIN intra_products AS p ON p.id = o.product_id
-            LEFT JOIN LATERAL (
-                SELECT image_url, image_type
-                FROM intra_product_images
-                WHERE product_id = o.product_id
-                ORDER BY
-                    CASE image_type WHEN 'image1' THEN 0 WHEN 'image2' THEN 1 ELSE 2 END,
-                    COALESCE(sort_order, 0), id
-                LIMIT 1
-            ) AS image ON TRUE
-            WHERE o.site = ANY(%s)
-              AND o.stat = '배송완료'
-              AND o.order_date >= %s
-              AND o.order_date < %s
-            ORDER BY o.gls_date DESC NULLS LAST, o.id DESC
-            """,
-            (sites, start_at.replace(tzinfo=None), end_at.replace(tzinfo=None)),
-        ).fetchall()
-    return [dict(row) for row in rows]
+    if config.ORDER_WORKER_TRANSPORT == "database":
+        with connection() as database:
+            rows = database.execute(
+                """
+                SELECT
+                    o.id, o.site, o.buyer, o.buyer_phone, o.order_name, o.order_option,
+                    o.order_ea, o.order_num1, o.order_num2, o.gls_num, o.gls_name,
+                    o.gls_date, o.order_date, p.p_num,
+                    image.image_url, image.image_type
+                FROM intra_orders AS o
+                LEFT JOIN intra_products AS p ON p.id = o.product_id
+                LEFT JOIN LATERAL (
+                    SELECT image_url, image_type
+                    FROM intra_product_images
+                    WHERE product_id = o.product_id
+                    ORDER BY
+                        CASE image_type WHEN 'image1' THEN 0 WHEN 'image2' THEN 1 ELSE 2 END,
+                        COALESCE(sort_order, 0), id
+                    LIMIT 1
+                ) AS image ON TRUE
+                WHERE o.site = ANY(%s)
+                  AND o.stat = '배송완료'
+                  AND o.order_date >= %s
+                  AND o.order_date < %s
+                ORDER BY o.gls_date DESC NULLS LAST, o.id DESC
+                """,
+                (sites, start_at.astimezone(KST).replace(tzinfo=None), end_at.astimezone(KST).replace(tzinfo=None)),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    headers = {}
+    if config.ORDER_WORKER_RUN_HISTORY_TOKEN:
+        headers["x-order-worker-token"] = config.ORDER_WORKER_RUN_HISTORY_TOKEN
+    response = requests.post(
+        config.INTRANET_JOB_API_URL,
+        headers=headers,
+        json={
+            "action": "unshipped-orders",
+            "start_at": _format_datetime(start_at),
+            "end_at": _format_datetime(end_at),
+        },
+        timeout=45,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    orders = payload.get("orders") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict) or not payload.get("success") or not isinstance(orders, list):
+        raise RuntimeError("인트라넷 주문 조회 실패")
+    return orders
 
 
 def _normalized(value: Any) -> str:
@@ -395,10 +417,12 @@ def _make_item(order: dict[str, Any], label: str, record: dict[str, Any]) -> dic
 async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
     checked_at = _now()
     start_at = checked_at - timedelta(days=14)
+    intranet_query_error = None
     try:
         internal_orders = _load_recent_delivered_orders(start_at, checked_at)
     except Exception:
-        raise RuntimeError("인트라넷 주문 조회 실패") from None
+        internal_orders = []
+        intranet_query_error = "인트라넷 주문 조회 실패"
     channel_results: list[dict[str, Any]] = []
     result_items: dict[int, dict[str, Any]] = {}
 
@@ -444,6 +468,8 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
                     "checkedAt": _now().isoformat(timespec="seconds"),
                     "summary": list(channel_results),
                     "items": list(result_items.values()),
+                    "intranetQuerySuccess": intranet_query_error is None,
+                    "intranetQueryError": intranet_query_error,
                     "currentSite": CHANNELS[len(channel_results)][1] if len(channel_results) < len(CHANNELS) else None,
                 }
                 try:
@@ -452,10 +478,12 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
                     pass
 
     success_count = sum(1 for result in channel_results if result["success"])
-    status = "succeeded" if success_count == len(CHANNELS) else "partial" if success_count else "failed"
+    status = "succeeded" if success_count == len(CHANNELS) and intranet_query_error is None else "partial" if success_count else "failed"
     return {
         "checkedAt": _now().isoformat(timespec="seconds"),
         "summary": channel_results,
         "items": list(result_items.values()),
+        "intranetQuerySuccess": intranet_query_error is None,
+        "intranetQueryError": intranet_query_error,
         "status": status,
     }
