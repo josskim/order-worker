@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 from playwright.async_api import Error as PlaywrightError, Page, async_playwright
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from order_worker import config
 from order_worker.database_transport import connection
@@ -405,10 +406,16 @@ async def _open(page: Page, url: str, site: str) -> dict[str, Any]:
     return await _extract_page(page)
 
 
-async def _login_specialoffer_readonly(page: Page) -> None:
+async def _open_specialoffer_login(page: Page) -> None:
     try:
         # Match the order collector's extended DOM-ready wait and transient retry.
         await specialoffer.goto_with_retry(page, SPECIALOFFER_LOGIN_URL)
+    except PlaywrightTimeoutError:
+        # The shared retry samples visibility only once. Allow the normal
+        # form wait only when the expected login document has committed.
+        current = urlsplit(page.url)
+        if current._replace(query="", fragment="").geturl() != SPECIALOFFER_LOGIN_URL:
+            raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError)") from None
     except Exception as exc:
         raise ChannelLoginError(f"로그인 페이지 이동 실패 ({type(exc).__name__})") from None
 
@@ -417,6 +424,9 @@ async def _login_specialoffer_readonly(page: Page) -> None:
     except Exception:
         raise ChannelLoginError("로그인 화면을 확인하지 못했습니다.") from None
 
+
+async def _login_specialoffer_readonly(page: Page) -> None:
+    await _open_specialoffer_login(page)
     try:
         await page.fill("#login_id", specialoffer_invoice.USER_ID)
         await page.fill("#login_pw", specialoffer_invoice.PASSWORD)
@@ -576,12 +586,15 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
                 browser = await playwright.chromium.launch(headless=config.HEADLESS)
                 context = await browser.new_context(accept_downloads=site == "special")
                 page = await context.new_page()
-                page.set_default_timeout(15000)
                 if site == "special":
                     page.set_default_navigation_timeout(specialoffer.NAVIGATION_TIMEOUT_MS)
+                else:
+                    page.set_default_timeout(15000)
                 try:
                     try:
                         await _login(page, site)
+                        if site == "special":
+                            page.set_default_timeout(15000)
                     except ChannelLoginError as exc:
                         channel_result["error"] = str(exc) or "로그인 실패"
                     except Exception:

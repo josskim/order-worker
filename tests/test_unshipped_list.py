@@ -129,6 +129,53 @@ def test_specialoffer_login_accepts_hidden_form_after_url_wait_timeout(monkeypat
     assert page.navigations == [unshipped_list.SPECIALOFFER_LOGIN_URL, unshipped_list.SPECIALOFFER_HOME_URL]
 
 
+@pytest.mark.parametrize("url", ["about:blank", "https://example.org/bbs/login.php",
+                                 unshipped_list.SPECIALOFFER_HOME_URL])
+def test_specialoffer_timeout_requires_login_document(url, monkeypatch):
+    async def timeout(*_args):
+        raise unshipped_list.PlaywrightTimeoutError("navigation")
+
+    monkeypatch.setattr(unshipped_list.specialoffer, "goto_with_retry", timeout)
+    page = type("Page", (), {"url": url})()
+    with pytest.raises(unshipped_list.ChannelLoginError, match="이동 실패"):
+        asyncio.run(unshipped_list._open_specialoffer_login(page))
+
+
+@pytest.mark.parametrize("appears", [True, False])
+def test_specialoffer_waits_for_late_form_after_final_timeout(appears):
+    class Page:
+        url = unshipped_list.SPECIALOFFER_LOGIN_URL
+        attempts = 0
+
+        async def goto(self, _url, **kwargs):
+            self.attempts += 1
+            assert kwargs == {"wait_until": "domcontentloaded", "timeout": 60000}
+            raise unshipped_list.PlaywrightTimeoutError("navigation")
+
+        async def wait_for_timeout(self, delay):
+            assert delay == 1000
+
+        def locator(self, selector):
+            assert selector == "#login_id"
+            return self
+
+        async def is_visible(self):
+            return False
+
+        async def wait_for(self, *, state, timeout):
+            assert (state, timeout) == ("visible", 20000)
+            if not appears:
+                raise unshipped_list.PlaywrightTimeoutError("form")
+
+    page = Page()
+    if appears:
+        asyncio.run(unshipped_list._open_specialoffer_login(page))
+    else:
+        with pytest.raises(unshipped_list.ChannelLoginError, match="로그인 화면"):
+            asyncio.run(unshipped_list._open_specialoffer_login(page))
+    assert page.attempts == 2
+
+
 def test_specialoffer_login_reports_navigation_exception_type_only():
     class Page:
         def __init__(self):
