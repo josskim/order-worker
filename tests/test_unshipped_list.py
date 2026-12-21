@@ -718,6 +718,38 @@ def test_pending_list_browser_fixture():
             await page.set_content("""<table><tr><td><input name="chk[]"></td><td>123456</td></tr></table>""")
             special = await unshipped_list._extract_page(page, mode="special")
             assert len(special["rows"]) == 1
+            await page.route("https://ownerclan.com/**", lambda route: route.fulfill(
+                content_type="text/html; charset=utf-8",
+                body="""<img src="btn_orderexceldown.gif"><table>
+                  <tr><td><a href="?order_no=123456">123456</a></td><td>배송준비</td></tr>
+                  <tr><td><a href="?product_id=654321">654321</a></td><td>상태</td></tr>
+                </table>"""))
+            await page.goto("https://ownerclan.com/vender/order_list.php")
+            linked = await unshipped_list._extract_page(page, mode="Fownerclan")
+            assert linked["hasOrderTable"] and len(linked["rows"]) == 1
+            assert unshipped_list._matches_order(linked["rows"][0], {"order_num1": "123456"}, "Fownerclan")
+            await page.set_content("<table>" + "<tr><td>상태</td></tr>" * 7 +
+                                   '<tr><td><img alt="주문번호"></td><td>상태</td></tr>'
+                                   '<tr><td>123456</td><td>준비중</td></tr></table>')
+            image = await unshipped_list._extract_page(page, mode="Fownerclan")
+            assert image["hasOrderTable"] and len(image["rows"]) == 1
             await browser.close()
 
     asyncio.run(check())
+
+
+def test_special_document_uses_independent_connection_once():
+    from unittest.mock import AsyncMock, Mock
+
+    route = AsyncMock()
+    route.request = Mock(resource_type="document")
+    route.request.is_navigation_request.return_value = True
+    asyncio.run(unshipped_list._special_document(route))
+    route.fetch.assert_awaited_once_with(max_redirects=0, max_retries=0, timeout=30000)
+    route.fulfill.assert_awaited_once_with(response=route.fetch.return_value)
+    route.fetch.return_value.dispose.assert_awaited_once()
+
+    route.fetch.side_effect = unshipped_list.PlaywrightError("timeout")
+    asyncio.run(unshipped_list._special_document(route))
+    route.abort.assert_awaited_once_with("timedout")
+    route.continue_.assert_not_awaited()

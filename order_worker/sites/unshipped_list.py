@@ -326,13 +326,43 @@ EXTRACT_ROWS_SCRIPT = """(mode) => {
   const text = element => (element?.innerText || element?.textContent || '').replace(/\\s+/g, ' ').trim();
   const rows = [];
   let hasOrderTable = false;
+  const owner = mode === 'ownerclan' || mode === 'Fownerclan';
+  const label = cell => {
+    if (!owner) return text(cell);
+    if (cell.querySelector('table')) return '';
+    const img = cell.querySelector('img');
+    return [text(cell), cell.title, cell.getAttribute('aria-label'), img?.alt, img?.title]
+      .filter(Boolean).join(' ').trim();
+  };
+  const orderLabel = /^(주문\\s*(번호|코드|no)|order\\s*(id|no))/i;
   for (const table of Array.from(document.querySelectorAll('table'))) {
-    const headerRow = strict ? Array.from(table.rows).slice(0, 6).find(row =>
-      Array.from(row.cells).some(cell => /^(주문\\s*(번호|코드|no)|order\\s*(id|no))/i.test(text(cell))))
+    const candidates = Array.from(table.rows);
+    const headerRow = strict ? (owner ? candidates : candidates.slice(0, 6)).find(row =>
+      Array.from(row.cells).some(cell => orderLabel.test(label(cell))))
       : table.querySelector('thead tr') || Array.from(table.querySelectorAll('tr')).find(row => row.querySelector('th'));
+    // Legacy lists can put an order number in a detail link without a text header.
+    if (owner && !headerRow && table.getClientRects().length &&
+        document.querySelector('img[src*="orderexceldown"],a[href*="OrderExcel"] img')) {
+      for (const row of candidates) {
+        if (!row.getClientRects().length || row.cells.length < 2) continue;
+        for (const a of row.querySelectorAll('a[href]')) {
+          if (a.closest('tr') !== row) continue;
+          const number = text(a);
+          if (!/^[A-Za-z0-9-]{5,}$/.test(number) || !/[0-9]/.test(number)) continue;
+          if (!URL.canParse(a.href)) continue;
+          const url = new URL(a.href);
+          if (url.origin !== location.origin || !/^https?:$/.test(url.protocol)) continue;
+          if (![...url.searchParams].some(([k,v]) =>
+              /^(order|od)_?(no|num|id|code)$/i.test(k) && v === number)) continue;
+          const cells = Array.from(row.cells).map(text);
+          rows.push({headers:['주문번호', ...cells.map(()=>'')], cells:[number, ...cells], text:text(row)});
+          hasOrderTable = true;
+        }
+      }
+    }
     const checkedList = mode === 'special' && table.querySelector('input[name="chk[]"]');
     if (strict && ((!headerRow && !checkedList) || !table.getClientRects().length)) continue;
-    const headers = headerRow ? Array.from(headerRow.querySelectorAll('th,td')).map(text) : [];
+    const headers = owner && headerRow ? Array.from(headerRow.cells).map(label) : headerRow ? Array.from(headerRow.querySelectorAll('th,td')).map(text) : [];
     if (headers.some(value => /주문\\s*(번호|코드|no)|order\\s*(id|no)/i.test(value))) hasOrderTable = true;
     for (const row of Array.from(table.querySelectorAll('tbody tr'))) {
       if (strict && (row.closest('table') !== table ||
@@ -605,6 +635,24 @@ async def _open(page: Page, url: str, site: str) -> dict[str, Any]:
     return await _extract_page(page)
 
 
+async def _special_document(route):
+    # Use Playwright's independent HTTP client with the same context cookies.
+    # Let the browser handle redirects. Never replay a login POST.
+    request = route.request
+    if not request.is_navigation_request() or request.resource_type != "document":
+        await route.continue_()
+        return
+    try:
+        response = await route.fetch(max_redirects=0, max_retries=0, timeout=30000)
+    except PlaywrightError:
+        await route.abort("timedout")
+        return
+    try:
+        await route.fulfill(response=response)
+    finally:
+        await response.dispose()
+
+
 async def _open_specialoffer_login(page: Page) -> None:
     try:
         # Match the order collector's extended DOM-ready wait and transient retry.
@@ -615,6 +663,8 @@ async def _open_specialoffer_login(page: Page) -> None:
         # form wait only when the expected login document has committed.
         current = urlsplit(page.url)
         if current._replace(query="", fragment="").geturl() != SPECIALOFFER_LOGIN_URL:
+            if hasattr(page, "route"):
+                await page.route("https://specialoffer.kr/**", _special_document)
             try:
                 await page.goto(SPECIALOFFER_LOGIN_URL, wait_until="commit",
                                 timeout=specialoffer.NAVIGATION_TIMEOUT_MS)
