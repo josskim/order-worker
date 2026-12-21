@@ -464,9 +464,21 @@ def _route(url):
     return parsed.path + ("?" + code if code in {"seller_main", "seller_odr_2", "seller_odr_3"} else "")
 
 
+def _diagnose(page, message: str) -> None:
+    # Only pass structural values and allowlisted routes, never raw browser errors.
+    events = getattr(page, "unshipped_diagnostics", None)
+    if isinstance(events, list):
+        if len(events) >= 64:
+            del events[8]  # Preserve initial navigation and the most recent evidence.
+        events.append(message[:1536])
+    print(message, flush=True)
+
+
 def _trace_documents(page, site):
     if not hasattr(page, "on"):
         return
+
+    page.unshipped_diagnostics = []
 
     def log(event, request, status=""):
         if request.resource_type != "document" or not request.is_navigation_request():
@@ -476,8 +488,8 @@ def _trace_documents(page, site):
                 return
         except PlaywrightError:
             pass  # A navigation can start before its frame is available.
-        print(f"[unshipped:{site}] {event} {_route(request.url)} "
-              f"redirect={bool(request.redirected_from)} {status}", flush=True)
+        _diagnose(page, f"[unshipped:{site}] {event} {_route(request.url)} "
+              f"redirect={bool(request.redirected_from)} {status}")
 
     def failed(request):
         reason = request.failure
@@ -489,8 +501,8 @@ def _trace_documents(page, site):
     page.on("request", lambda req: log("request", req))
     page.on("response", lambda res: log("response", res.request, res.status))
     page.on("requestfailed", failed)
-    page.on("framenavigated", lambda frame: print(
-        f"[unshipped:{site}] commit {_route(frame.url)}", flush=True
+    page.on("framenavigated", lambda frame: _diagnose(page,
+        f"[unshipped:{site}] commit {_route(frame.url)}"
     ) if frame == page.main_frame else None)
 
 
@@ -519,19 +531,22 @@ async def _snapshot(page, site, stage):
     import asyncio
     try:
         frames = page.frames
-        cookies = await asyncio.wait_for(page.context.cookies([page.url]), 2)
-        print(f"[unshipped:{site}] {stage} path={_route(page.url)} "
-              f"cookies={len(cookies)} frames={len(frames)}", flush=True)
+        try:
+            cookie_count = len(await asyncio.wait_for(page.context.cookies([page.url]), 2))
+        except Exception:
+            cookie_count = "unknown"
+        _diagnose(page, f"[unshipped:{site}] {stage} path={_route(page.url)} "
+              f"cookies={cookie_count} frames={len(frames)}")
         for index, frame in enumerate(frames):
             try:
                 parent = frames.index(frame.parent_frame) if frame.parent_frame else -1
                 shape = await asyncio.wait_for(frame.evaluate(_STRUCTURE), 2)
-                print(f"[unshipped:{site}] {stage} frame={index} parent={parent} "
-                      f"path={_route(frame.url)} {shape}", flush=True)
+                _diagnose(page, f"[unshipped:{site}] {stage} frame={index} parent={parent} "
+                      f"path={_route(frame.url)} {shape}")
             except Exception:
-                print(f"[unshipped:{site}] {stage} frame={index} unreadable", flush=True)
+                _diagnose(page, f"[unshipped:{site}] {stage} frame={index} unreadable")
     except Exception:
-        print(f"[unshipped:{site}] {stage} snapshot unavailable", flush=True)
+        _diagnose(page, f"[unshipped:{site}] {stage} snapshot unavailable")
 
 
 async def _open_pending_list(page: Page, url: str, site: str) -> dict[str, Any]:
@@ -595,6 +610,7 @@ async def _open_specialoffer_login(page: Page) -> None:
         # Match the order collector's extended DOM-ready wait and transient retry.
         await specialoffer.goto_with_retry(page, SPECIALOFFER_LOGIN_URL)
     except PlaywrightTimeoutError:
+        _diagnose(page, f"[unshipped:special] shared-timeout path={_route(page.url)}")
         # The shared retry samples visibility only once. Allow the normal
         # form wait only when the expected login document has committed.
         current = urlsplit(page.url)
@@ -603,6 +619,7 @@ async def _open_specialoffer_login(page: Page) -> None:
                 await page.goto(SPECIALOFFER_LOGIN_URL, wait_until="commit",
                                 timeout=specialoffer.NAVIGATION_TIMEOUT_MS)
             except PlaywrightTimeoutError:
+                _diagnose(page, f"[unshipped:special] commit-timeout path={_route(page.url)}")
                 try:
                     await page.wait_for_url(SPECIALOFFER_LOGIN_URL, wait_until="commit", timeout=5000)
                 except PlaywrightError:
@@ -731,8 +748,8 @@ async def _query_site(page: Page, site: str) -> tuple[list[dict[str, Any]], bool
         try:
             result = await _open(page, route, site)
             if site in OWNERCLAN_CHANNELS or site == "special":
-                print(f"[unshipped:{site}] list={_route(route)} table={result['hasOrderTable']} "
-                      f"records={len(result['rows'])} empty={result['emptyMessage']}", flush=True)
+                _diagnose(page, f"[unshipped:{site}] list={_route(route)} table={result['hasOrderTable']} "
+                      f"records={len(result['rows'])} empty={result['emptyMessage']}")
             if site in OWNERCLAN_CHANNELS and not result["emptyMessage"]:
                 if not result["hasOrderTable"]:
                     raise PublicQueryError("주문목록 표 인식 실패 · 프레임 및 활성 메뉴 확인 필요")
@@ -810,6 +827,7 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
                     try:
                         if site in OWNERCLAN_CHANNELS or site == "special":
                             _trace_documents(page, site)
+                            channel_result["diagnostics"] = getattr(page, "unshipped_diagnostics", [])
                         await _login(page, site)
                         if site in OWNERCLAN_CHANNELS or site == "special":
                             await _snapshot(page, site, "after-login")

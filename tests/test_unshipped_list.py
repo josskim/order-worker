@@ -483,6 +483,9 @@ def test_http_transport_loads_intranet_orders_through_worker_api(monkeypatch):
 
 def test_internal_order_failure_does_not_stop_channel_queries(monkeypatch):
     class Page:
+        def on(self, *_args):
+            pass
+
         def set_default_timeout(self, _timeout):
             return None
 
@@ -537,7 +540,14 @@ def test_internal_order_failure_does_not_stop_channel_queries(monkeypatch):
     monkeypatch.setattr(unshipped_list, "_login", login)
     monkeypatch.setattr(unshipped_list, "_query_site", query_site)
 
-    result = asyncio.run(unshipped_list.run())
+    progress = []
+    result = asyncio.run(unshipped_list.run(on_progress=progress.append))
+    for payload in (progress[-1], result):
+        traced = {item["siteCode"]: item["diagnostics"] for item in payload["summary"]
+                  if "diagnostics" in item}
+        assert set(traced) == {"ownerclan", "Fownerclan", "special"}
+        for site, events in traced.items():
+            assert events[-1] == f"[unshipped:{site}] final snapshot unavailable"
 
     assert len(result["summary"]) == len(unshipped_list.CHANNELS)
     assert sum(channel["success"] for channel in result["summary"]) == len(unshipped_list.CHANNELS) - 1
@@ -675,10 +685,11 @@ def test_document_diagnostics_are_structural(capsys):
                 <tr><td>PRIVATE</td></tr></table><iframe srcdoc="PRIVATE"></iframe>"""))
             await page.goto("https://ownerclan.com/vender/order_list.php?q=PRIVATE")
             await unshipped_list._snapshot(page, "Fownerclan", "final")
+            assert page.unshipped_diagnostics == capsys.readouterr().out.splitlines()
             await browser.close()
+            return page.unshipped_diagnostics
 
-    asyncio.run(check())
-    output = capsys.readouterr().out
+    output = "\n".join(asyncio.run(check()))
     assert "PRIVATE" not in output
     for value in ("request /vender/order_list.php", "response", "commit", "frames=2",
                   "parent=0", "주문번호", "발송처리", "주문관리", "'rows': 2"):
