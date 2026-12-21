@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -17,6 +18,7 @@ from order_worker.sites import (
     domeggook_invoice,
     domesin_invoice,
     onchannel_invoice,
+    ownerclan,
     ownerclan_invoice,
     specialoffer,
     specialoffer_invoice,
@@ -558,7 +560,6 @@ _STRUCTURE = r"""() => {
 
 
 async def _snapshot(page, site, stage):
-    import asyncio
     try:
         frames = page.frames
         try:
@@ -635,19 +636,95 @@ async def _open(page: Page, url: str, site: str) -> dict[str, Any]:
     return await _extract_page(page)
 
 
-async def _special_document(route):
+def _owner_export_rows(path):
+    from openpyxl import load_workbook
+
+    book = load_workbook(path, read_only=True, data_only=True)
+    try:
+        rows = book.worksheets[0].iter_rows(values_only=True)
+        header = next(rows, ())
+        expected = {16: "주문번호", 20: "배송일", 24: "주문순번", 26: "송장번호"}
+        if any(i >= len(header) or _normalized(header[i]) != value for i, value in expected.items()):
+            raise ValueError("unexpected export schema")
+        records = []
+        for row in rows:
+            if not any(row):
+                continue
+            if not row[16] or not str(row[16]).strip():
+                raise ValueError("missing order number")
+            if row[20] or row[26]:
+                continue
+            records.append({"headers": ["주문번호", "주문번호"], "cells": [
+                str(row[16]).strip(), str(row[24] or "").strip()]})
+        return records
+    finally:
+        book.close()
+
+
+async def _owner_export(page, site):
+    # Reuse only the collector's button lookup. Never save or upload the file.
+    try:
+        frame, button = await ownerclan.find_download_button(page, timeout_seconds=5)
+        if urlsplit(frame.url)[:3] != urlsplit("https://ownerclan.com/vender/order_list.php")[:3]:
+            raise ValueError("unexpected frame")
+        async with page.expect_download(timeout=30000) as pending:
+            await button.click(timeout=10000)
+        download = await pending.value
+        try:
+            with (await download.path()).open("rb") as stream:
+                records = _owner_export_rows(stream)
+        finally:
+            await download.delete()
+    except Exception:
+        raise PublicQueryError("주문목록 표 및 엑셀 확인 실패") from None
+    _diagnose(page, f"[unshipped:{site}] export pending={len(records)}")
+    return records
+
+
+def _public_login_get():
+    with requests.Session() as session:
+        session.trust_env = False
+        return session.get(SPECIALOFFER_LOGIN_URL, allow_redirects=False, timeout=(8, 10))
+
+
+async def _special_document(route, page=None):
     # Use Playwright's independent HTTP client with the same context cookies.
     # Let the browser handle redirects. Never replay a login POST.
     request = route.request
-    if not request.is_navigation_request() or request.resource_type != "document":
+    if request.method != "GET" or not request.is_navigation_request() or request.resource_type != "document":
         await route.continue_()
         return
+    if page is not None:
+        _diagnose(page, "[unshipped:special] http request")
     try:
         response = await route.fetch(max_redirects=0, max_retries=0, timeout=30000)
-    except PlaywrightError:
+    except PlaywrightError as exc:
+        if page is not None:
+            reason = next((s for s in ("ETIMEDOUT", "ECONNRESET", "ENOTFOUND", "ECONNREFUSED", "Timeout")
+                           if s.lower() in str(exc).lower()), "other")
+            _diagnose(page, f"[unshipped:special] http failed {reason}")
+            # Try a different TLS stack only on the public login GET, without credentials.
+            if request.method == "GET" and request.url == SPECIALOFFER_LOGIN_URL:
+                _diagnose(page, "[unshipped:special] independent GET")
+                try:
+                    login = await asyncio.to_thread(_public_login_get)
+                    _diagnose(page, f"[unshipped:special] independent response {login.status_code}")
+                    cookies = login.raw.headers.getlist("Set-Cookie")
+                    if login.status_code == 200 and len(cookies) <= 1:
+                        headers = {k.lower(): v for k, v in login.headers.items()
+                                   if k.lower() in {"content-type", "content-security-policy",
+                                                    "referrer-policy", "x-frame-options"}}
+                        if cookies:
+                            headers["set-cookie"] = cookies[0]
+                        await route.fulfill(status=200, headers=headers, body=login.content)
+                        return
+                except requests.RequestException as error:
+                    _diagnose(page, f"[unshipped:special] independent failed {type(error).__name__}")
         await route.abort("timedout")
         return
     try:
+        if page is not None:
+            _diagnose(page, f"[unshipped:special] http response {response.status}")
         await route.fulfill(response=response)
     finally:
         await response.dispose()
@@ -664,7 +741,7 @@ async def _open_specialoffer_login(page: Page) -> None:
         current = urlsplit(page.url)
         if current._replace(query="", fragment="").geturl() != SPECIALOFFER_LOGIN_URL:
             if hasattr(page, "route"):
-                await page.route("https://specialoffer.kr/**", _special_document)
+                await page.route(SPECIALOFFER_LOGIN_URL, lambda route: _special_document(route, page), times=1)
             try:
                 await page.goto(SPECIALOFFER_LOGIN_URL, wait_until="commit",
                                 timeout=specialoffer.NAVIGATION_TIMEOUT_MS)
@@ -802,7 +879,9 @@ async def _query_site(page: Page, site: str) -> tuple[list[dict[str, Any]], bool
                       f"records={len(result['rows'])} empty={result['emptyMessage']}")
             if site in OWNERCLAN_CHANNELS and not result["emptyMessage"]:
                 if not result["hasOrderTable"]:
-                    raise PublicQueryError("주문목록 표 인식 실패 · 프레임 및 활성 메뉴 확인 필요")
+                    results.extend(await _owner_export(page, site))
+                    succeeded_routes += 1
+                    continue
                 if not result["rows"]:
                     raise PublicQueryError("주문번호 열 확인 · 데이터 행과 빈 목록 안내 없음")
             if not result["rows"] and not result["emptyMessage"]:
@@ -865,7 +944,7 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
             }
             try:
                 browser = await playwright.chromium.launch(headless=config.HEADLESS)
-                context = await browser.new_context(accept_downloads=site == "special")
+                context = await browser.new_context(accept_downloads=site in OWNERCLAN_CHANNELS or site == "special")
                 page = await context.new_page()
                 if site == "special":
                     page.set_default_navigation_timeout(specialoffer.NAVIGATION_TIMEOUT_MS)

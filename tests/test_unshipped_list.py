@@ -742,7 +742,7 @@ def test_special_document_uses_independent_connection_once():
     from unittest.mock import AsyncMock, Mock
 
     route = AsyncMock()
-    route.request = Mock(resource_type="document")
+    route.request = Mock(resource_type="document", method="GET")
     route.request.is_navigation_request.return_value = True
     asyncio.run(unshipped_list._special_document(route))
     route.fetch.assert_awaited_once_with(max_redirects=0, max_retries=0, timeout=30000)
@@ -753,3 +753,48 @@ def test_special_document_uses_independent_connection_once():
     asyncio.run(unshipped_list._special_document(route))
     route.abort.assert_awaited_once_with("timedout")
     route.continue_.assert_not_awaited()
+
+
+def test_owner_export_requires_schema_and_skips_shipped():
+    from io import BytesIO
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    def read():
+        data = BytesIO()
+        book.save(data)
+        return unshipped_list._owner_export_rows(data)
+
+    with pytest.raises(ValueError):
+        read()
+    sheet["Q1"], sheet["U1"], sheet["Y1"], sheet["AA1"] = "주문번호", "배송일", "주문순번", "송장번호"
+    assert read() == []
+    sheet["Q2"], sheet["Y2"] = "00123456", "12345678"
+    sheet["Q3"], sheet["AA3"] = "333333", "1234"
+    sheet["Q4"], sheet["U4"] = "444444", "2026-12-20"
+    assert [r["cells"] for r in read()] == [["00123456", "12345678"]]
+    sheet["Y5"] = "555555"
+    with pytest.raises(ValueError):
+        read()
+
+
+def test_special_public_get_recovery_and_post_passthrough(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    route = AsyncMock()
+    route.request = Mock(method="GET", url=unshipped_list.SPECIALOFFER_LOGIN_URL, resource_type="document")
+    route.fetch.side_effect = unshipped_list.PlaywrightError("ETIMEDOUT private")
+    page = Mock(unshipped_diagnostics=[])
+    response = Mock(status_code=200, headers={}, content=b"form")
+    response.raw.headers.getlist.return_value = []
+    get = Mock(return_value=response)
+    monkeypatch.setattr(unshipped_list, "_public_login_get", get)
+    asyncio.run(unshipped_list._special_document(route, page))
+    route.fulfill.assert_awaited_once()
+    assert "private" not in str(page.unshipped_diagnostics)
+    route.request.method = "POST"
+    asyncio.run(unshipped_list._special_document(route, page))
+    route.continue_.assert_awaited_once()
+    route.fetch.assert_awaited_once()
+    get.assert_called_once()
