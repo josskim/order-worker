@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
@@ -321,15 +321,22 @@ def _serialize_order(order: dict[str, Any], site_label: str) -> dict[str, Any]:
     }
 
 
-EXTRACT_ROWS_SCRIPT = """() => {
+EXTRACT_ROWS_SCRIPT = """(mode) => {
+  const strict = Boolean(mode);
   const text = element => (element?.innerText || element?.textContent || '').replace(/\\s+/g, ' ').trim();
   const rows = [];
   let hasOrderTable = false;
   for (const table of Array.from(document.querySelectorAll('table'))) {
-    const headerRow = table.querySelector('thead tr') || Array.from(table.querySelectorAll('tr')).find(row => row.querySelector('th'));
+    const headerRow = strict ? Array.from(table.rows).slice(0, 6).find(row =>
+      Array.from(row.cells).some(cell => /^(주문\\s*(번호|코드|no)|order\\s*(id|no))/i.test(text(cell))))
+      : table.querySelector('thead tr') || Array.from(table.querySelectorAll('tr')).find(row => row.querySelector('th'));
+    const checkedList = mode === 'special' && table.querySelector('input[name="chk[]"]');
+    if (strict && ((!headerRow && !checkedList) || !table.getClientRects().length)) continue;
     const headers = headerRow ? Array.from(headerRow.querySelectorAll('th,td')).map(text) : [];
     if (headers.some(value => /주문\\s*(번호|코드|no)|order\\s*(id|no)/i.test(value))) hasOrderTable = true;
     for (const row of Array.from(table.querySelectorAll('tbody tr'))) {
+      if (strict && (row.closest('table') !== table ||
+          (headerRow ? row.rowIndex <= headerRow.rowIndex : !row.querySelector('input[name="chk[]"]')))) continue;
       const cells = Array.from(row.querySelectorAll(':scope > td, :scope > th')).map(text);
       if (cells.length < 2 || !text(row)) continue;
       const rect = row.getBoundingClientRect();
@@ -351,11 +358,14 @@ EXTRACT_ROWS_SCRIPT = """() => {
     if (rect.width === 0 || rect.height === 0) continue;
     const grid = row.closest('[role="grid"], [role="table"]');
     const headers = Array.from(grid?.querySelectorAll('[role="columnheader"]') || []).map(text);
+    if (strict && !headers.some(value => /주문\\s*(번호|코드|no)|order\\s*(id|no)/i.test(value))) continue;
     if (headers.some(value => /주문\\s*(번호|코드|no)|order\\s*(id|no)/i.test(value))) hasOrderTable = true;
     rows.push({ headers, cells, text: text(row), attributes: [], links: [] });
   }
   const bodyText = text(document.body);
-  const emptyMessage = /(조회|검색).*(없|0건)|주문.*없|데이터가 없습니다/i.test(bodyText);
+  const emptyMessage = strict
+    ? /(조회|검색|주문|등록|데이터)[^\\n]{0,24}(없습니다|없음|(?<!\\d)0\\s*건)/.test(document.body?.innerText || '')
+    : /(조회|검색).*(없|0건)|주문.*없|데이터가 없습니다/i.test(bodyText);
   return { rows, hasOrderTable, emptyMessage };
 }"""
 
@@ -396,16 +406,17 @@ async def _domeggook_orders(page: Page) -> list[dict[str, Any]]:
     raise PublicQueryError("발주·발송 전체 건수와 주문번호 열을 확인하지 못했습니다. 페이지 누락 가능성")
 
 
-async def _extract_page(page: Page) -> dict[str, Any]:
+async def _extract_page(page: Page, *, mode: str = "") -> dict[str, Any]:
     combined: dict[str, Any] = {"rows": [], "hasOrderTable": False, "emptyMessage": False}
     for frame in page.frames:
         try:
-            result = await frame.evaluate(EXTRACT_ROWS_SCRIPT)
+            result = await frame.evaluate(EXTRACT_ROWS_SCRIPT, mode)
         except Exception:
             continue
         combined["rows"].extend(result.get("rows") or [])
         combined["hasOrderTable"] = combined["hasOrderTable"] or bool(result.get("hasOrderTable"))
-        combined["emptyMessage"] = combined["emptyMessage"] or bool(result.get("emptyMessage"))
+        if not mode or frame == page.main_frame or result.get("hasOrderTable"):
+            combined["emptyMessage"] = combined["emptyMessage"] or bool(result.get("emptyMessage"))
     return combined
 
 
@@ -442,11 +453,50 @@ async def _goto_specialoffer_readonly(page: Page, url: str) -> None:
         pass
 
 
+async def _open_pending_list(page: Page, url: str, site: str) -> dict[str, Any]:
+    expected = urlsplit(url)
+
+    def on_list() -> bool:
+        current = urlsplit(page.url)
+        return (current[:3] == expected[:3] and
+                parse_qs(current.query).get("code") == parse_qs(expected.query).get("code"))
+
+    # Repeat only the list GET. Login submission and order actions are never retried.
+    for attempt in range(2):
+        try:
+            response = await page.goto(url, wait_until="commit", timeout=60000 if site == "special" else 45000)
+        except PlaywrightError:
+            if attempt:
+                raise
+            continue
+        await _raise_if_login_page(page, site)
+        if response and not response.ok:
+            if attempt:
+                raise PublicQueryError(f"주문목록 문서 응답 오류 (HTTP {response.status})")
+            continue
+        empty_count = 0
+        for _ in range(30):
+            await _raise_if_login_page(page, site)
+            if on_list():
+                result = await _extract_page(page, mode=site)
+                if result["rows"]:
+                    return result
+                empty_count = empty_count + 1 if result["emptyMessage"] else 0
+                if empty_count >= 3:
+                    return result
+            else:
+                empty_count = 0
+            await page.wait_for_timeout(500)
+    await _raise_if_login_page(page, site)
+    if not on_list():
+        raise PublicQueryError("주문목록 이동 후 예상 경로와 다름")
+    return {"rows": [], "hasOrderTable": False, "emptyMessage": False}
+
+
 async def _open(page: Page, url: str, site: str) -> dict[str, Any]:
-    if site == "special":
-        await _goto_specialoffer_readonly(page, url)
-    else:
-        await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+    if site in OWNERCLAN_CHANNELS or site == "special":
+        return await _open_pending_list(page, url, site)
+    await page.goto(url, wait_until="domcontentloaded", timeout=45000)
     await _raise_if_login_page(page, site)
     try:
         await page.wait_for_load_state("networkidle", timeout=8000)
@@ -469,6 +519,11 @@ async def _open_specialoffer_login(page: Page) -> None:
             try:
                 await page.goto(SPECIALOFFER_LOGIN_URL, wait_until="commit",
                                 timeout=specialoffer.NAVIGATION_TIMEOUT_MS)
+            except PlaywrightTimeoutError:
+                try:
+                    await page.wait_for_url(SPECIALOFFER_LOGIN_URL, wait_until="commit", timeout=5000)
+                except PlaywrightError:
+                    raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError) · 재시도 후 문서 응답 없음") from None
             except Exception:
                 raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError) · 재시도 후 문서 응답 없음") from None
     except Exception as exc:
@@ -478,7 +533,8 @@ async def _open_specialoffer_login(page: Page) -> None:
         raise ChannelLoginError("로그인 페이지 이동 실패 (예상 경로와 다름)")
 
     try:
-        await page.locator("#login_id").wait_for(state="visible", timeout=20000)
+        for selector in ("#login_id", "#login_pw", "#login_fld > dl > dd:nth-child(5) > button"):
+            await page.locator(selector).wait_for(state="visible", timeout=20000)
     except Exception:
         raise ChannelLoginError("로그인 화면을 확인하지 못했습니다.") from None
 

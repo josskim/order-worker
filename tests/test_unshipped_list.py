@@ -156,7 +156,7 @@ def test_specialoffer_waits_for_late_form_after_final_timeout(appears):
             assert delay == 1000
 
         def locator(self, selector):
-            assert selector == "#login_id"
+            assert selector in ("#login_id", "#login_pw", "#login_fld > dl > dd:nth-child(5) > button")
             return self
 
         async def is_visible(self):
@@ -589,7 +589,7 @@ def test_specialoffer_retries_uncommitted_login(monkeypatch):
             self.url = url
 
         def locator(self, selector):
-            assert selector == "#login_id"
+            assert selector in ("#login_id", "#login_pw", "#login_fld > dl > dd:nth-child(5) > button")
             return self
 
         async def wait_for(self, **kwargs):
@@ -597,3 +597,75 @@ def test_specialoffer_retries_uncommitted_login(monkeypatch):
 
     monkeypatch.setattr(unshipped_list.specialoffer, "goto_with_retry", timeout)
     asyncio.run(unshipped_list._open_specialoffer_login(Page()))
+
+
+def test_special_late_commit(monkeypatch):
+    async def timeout(*args, **kwargs):
+        raise unshipped_list.PlaywrightTimeoutError("navigation")
+
+    class Page:
+        url = "about:blank"
+        goto = timeout
+
+        async def wait_for_url(self, url, **kwargs):
+            assert kwargs == {"wait_until": "commit", "timeout": 5000}
+            self.url = url
+
+        def locator(self, selector):
+            return self
+
+        async def wait_for(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(unshipped_list.specialoffer, "goto_with_retry", timeout)
+    asyncio.run(unshipped_list._open_specialoffer_login(Page()))
+
+
+@pytest.mark.parametrize("site", ["ownerclan", "Fownerclan", "special"])
+def test_pending_list_retries_and_requires_stable_empty(site, monkeypatch):
+    class Page:
+        visits = polls = 0
+
+        async def goto(self, url, **kwargs):
+            self.visits += 1
+            self.url = url
+
+        async def wait_for_timeout(self, delay):
+            assert delay == 500
+
+    async def extract(page, *, mode):
+        assert mode == site
+        page.polls += 1
+        return {"rows": [], "hasOrderTable": True, "emptyMessage": page.polls >= 31}
+
+    monkeypatch.setattr(unshipped_list, "_extract_page", extract)
+    page = Page()
+    result = asyncio.run(unshipped_list._open(page, "https://example.org/list", site))
+    assert result["emptyMessage"] and (page.visits, page.polls) == (2, 33)
+
+
+def test_pending_list_browser_fixture():
+    from playwright.async_api import async_playwright
+    from pathlib import Path
+
+    async def check():
+        async with async_playwright() as pw:
+            if not Path(pw.chromium.executable_path).exists():
+                pytest.skip("local Chromium unavailable")
+            browser = await pw.chromium.launch()
+            page = await browser.new_page()
+            await page.set_content("""<table><tr><td>검색</td><td>10건</td></tr></table>
+                <iframe srcdoc="데이터가 없습니다"></iframe>""")
+            initial = await unshipped_list._extract_page(page, mode="Fownerclan")
+            assert not initial["rows"] and not initial["emptyMessage"]
+            await page.frames[1].set_content("""<table><tr><th colspan="2">목록</th></tr>
+                <tr><td>주문번호</td><td>상태</td></tr>
+                <tr><td>123456</td><td>준비중</td></tr></table>""")
+            loaded = await unshipped_list._extract_page(page, mode="Fownerclan")
+            assert [r["cells"] for r in loaded["rows"]] == [["123456", "준비중"]]
+            await page.set_content("""<table><tr><td><input name="chk[]"></td><td>123456</td></tr></table>""")
+            special = await unshipped_list._extract_page(page, mode="special")
+            assert len(special["rows"]) == 1
+            await browser.close()
+
+    asyncio.run(check())
