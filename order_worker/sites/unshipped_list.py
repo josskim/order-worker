@@ -720,6 +720,8 @@ async def _special_document(route, page=None):
                         return
                 except requests.RequestException as error:
                     _diagnose(page, f"[unshipped:special] independent failed {type(error).__name__}")
+                    if isinstance(error, requests.ConnectTimeout):
+                        page.special_login_connect_timeout = True
         await route.abort("timedout")
         return
     try:
@@ -731,6 +733,7 @@ async def _special_document(route, page=None):
 
 
 async def _open_specialoffer_login(page: Page) -> None:
+    page.special_login_connect_timeout = False
     try:
         # Match the order collector's extended DOM-ready wait and transient retry.
         await specialoffer.goto_with_retry(page, SPECIALOFFER_LOGIN_URL)
@@ -745,14 +748,16 @@ async def _open_specialoffer_login(page: Page) -> None:
             try:
                 await page.goto(SPECIALOFFER_LOGIN_URL, wait_until="commit",
                                 timeout=specialoffer.NAVIGATION_TIMEOUT_MS)
-            except PlaywrightTimeoutError:
+            except Exception as exc:
+                if page.special_login_connect_timeout:
+                    raise ChannelLoginError("로그인 전 독립 GET 연결 시간 초과 (ConnectTimeout)") from None
+                if not isinstance(exc, PlaywrightTimeoutError):
+                    raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError) · 로그인 경로 진입 미확인") from None
                 _diagnose(page, f"[unshipped:special] commit-timeout path={_route(page.url)}")
                 try:
                     await page.wait_for_url(SPECIALOFFER_LOGIN_URL, wait_until="commit", timeout=5000)
                 except PlaywrightError:
                     raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError) · 로그인 경로 진입 미확인") from None
-            except Exception:
-                raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError) · 로그인 경로 진입 미확인") from None
     except Exception as exc:
         raise ChannelLoginError(f"로그인 페이지 이동 실패 ({type(exc).__name__})") from None
 

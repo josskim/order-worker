@@ -798,3 +798,29 @@ def test_special_public_get_recovery_and_post_passthrough(monkeypatch):
     route.continue_.assert_awaited_once()
     route.fetch.assert_awaited_once()
     get.assert_called_once()
+
+
+def test_special_connect_timeout_stops_before_credentials(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    u = unshipped_list
+    page = AsyncMock(url="about:blank", unshipped_diagnostics=[])
+    route = AsyncMock()
+    route.request = Mock(method="GET", url=u.SPECIALOFFER_LOGIN_URL, resource_type="document")
+    route.fetch.side_effect = u.PlaywrightError("Timeout")
+    get = Mock(side_effect=u.requests.ConnectTimeout("private"))
+    monkeypatch.setattr(u, "_public_login_get", get)
+    monkeypatch.setattr(u.specialoffer, "goto_with_retry", AsyncMock(side_effect=u.PlaywrightTimeoutError("timeout")))
+
+    async def navigate(*args, **kwargs):
+        await page.route.await_args.args[1](route)
+        raise u.PlaywrightError("aborted")
+
+    page.goto.side_effect = navigate
+    with pytest.raises(u.ChannelLoginError, match="ConnectTimeout"):
+        asyncio.run(u._login_specialoffer_readonly(page))
+    get.assert_called_once()
+    route.abort.assert_awaited_once()
+    page.fill.assert_not_awaited()
+    page.wait_for_url.assert_not_awaited()
+    assert "private" not in str(page.unshipped_diagnostics)
