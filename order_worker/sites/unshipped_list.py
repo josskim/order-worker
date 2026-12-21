@@ -87,6 +87,10 @@ class ChannelLoginError(RuntimeError):
     pass
 
 
+class SpecialLoginConnectTimeout(ChannelLoginError):
+    """Only raised before any login submission."""
+
+
 class ChannelQueryError(RuntimeError):
     pass
 
@@ -683,22 +687,23 @@ async def _owner_export(page, site):
     return records
 
 
-async def _open_specialoffer_login(page: Page) -> None:
+async def _open_specialoffer_login(page: Page, *, deferred: bool = False) -> None:
     # Only retry the public GET. Keep the browser session for the single login submission.
     try:
-        await specialoffer.goto_with_retry(
-            page, SPECIALOFFER_LOGIN_URL, attempts=2, timeout_ms=90000, retry_delay_ms=15000,
-        )
+        if deferred:
+            await specialoffer.goto_with_retry(page, SPECIALOFFER_LOGIN_URL, attempts=1)
+        else:
+            await specialoffer.goto_with_retry(page, SPECIALOFFER_LOGIN_URL)
     except PlaywrightTimeoutError:
         _diagnose(page, f"[unshipped:special] shared-timeout path={_route(page.url)}")
         if urlsplit(page.url)._replace(query="", fragment="").geturl() != SPECIALOFFER_LOGIN_URL:
             try:
                 await page.wait_for_url(SPECIALOFFER_LOGIN_URL, wait_until="commit", timeout=5000)
             except PlaywrightError:
-                raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError) · 로그인 경로 진입 미확인") from None
+                raise SpecialLoginConnectTimeout("로그인 페이지 이동 실패 (TimeoutError) · 로그인 경로 진입 미확인") from None
     except Exception as exc:
         if isinstance(exc, PlaywrightError) and "ERR_CONNECTION_TIMED_OUT" in str(exc):
-            raise ChannelLoginError("로그인 전 GET 연결 시간 초과 (ERR_CONNECTION_TIMED_OUT)") from None
+            raise SpecialLoginConnectTimeout("로그인 전 GET 연결 시간 초과 (ERR_CONNECTION_TIMED_OUT)") from None
         raise ChannelLoginError(f"로그인 페이지 이동 실패 ({type(exc).__name__})") from None
 
     if urlsplit(page.url)._replace(query="", fragment="").geturl() != SPECIALOFFER_LOGIN_URL:
@@ -711,8 +716,8 @@ async def _open_specialoffer_login(page: Page) -> None:
         raise ChannelLoginError("로그인 화면을 확인하지 못했습니다.") from None
 
 
-async def _login_specialoffer_readonly(page: Page) -> None:
-    await _open_specialoffer_login(page)
+async def _login_specialoffer_readonly(page: Page, *, deferred: bool = False) -> None:
+    await _open_specialoffer_login(page, deferred=deferred)
     await _snapshot(page, "special", "form-ready")
     try:
         await page.fill("#login_id", specialoffer_invoice.USER_ID)
@@ -880,7 +885,10 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
     result_items: dict[int, dict[str, Any]] = {}
 
     async with async_playwright() as playwright:
-        for site, label in CHANNELS:
+        pending = list(CHANNELS)
+        while pending:
+            site, label = pending.pop(0)
+            deferred = site == "special" and any(r["siteCode"] == site for r in channel_results)
             channel_result: dict[str, Any] = {
                 "siteCode": site,
                 "site": label,
@@ -902,12 +910,17 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
                         if site in OWNERCLAN_CHANNELS or site == "special":
                             _trace_documents(page, site)
                             channel_result["diagnostics"] = getattr(page, "unshipped_diagnostics", [])
-                        await _login(page, site)
+                        if deferred:
+                            await _login_specialoffer_readonly(page, deferred=True)
+                        else:
+                            await _login(page, site)
                         if site in OWNERCLAN_CHANNELS or site == "special":
                             await _snapshot(page, site, "after-login")
                         if site == "special":
                             page.set_default_timeout(15000)
                     except ChannelLoginError as exc:
+                        if site == "special" and not deferred and isinstance(exc, SpecialLoginConnectTimeout):
+                            pending.append((site, label))
                         channel_result["error"] = str(exc) or "로그인 실패"
                     except Exception:
                         channel_result["error"] = "로그인 실패"
@@ -933,7 +946,12 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
             except Exception:
                 channel_result["error"] = "조회 실패"
 
-            channel_results.append(channel_result)
+            if deferred:
+                channel_result["deferredRetry"] = True
+                index = next(i for i, r in enumerate(channel_results) if r["siteCode"] == site)
+                channel_results[index] = channel_result
+            else:
+                channel_results.append(channel_result)
             if on_progress:
                 progress = {
                     "checkedAt": _now().isoformat(timespec="seconds"),
@@ -942,7 +960,7 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
                     "items": list(result_items.values()),
                     "intranetQuerySuccess": intranet_query_error is None,
                     "intranetQueryError": intranet_query_error,
-                    "currentSite": CHANNELS[len(channel_results)][1] if len(channel_results) < len(CHANNELS) else None,
+                    "currentSite": pending[0][1] if pending else None,
                 }
                 try:
                     on_progress(progress)

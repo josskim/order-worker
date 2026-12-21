@@ -149,11 +149,11 @@ def test_specialoffer_waits_for_late_form_after_final_timeout(appears):
 
         async def goto(self, _url, **kwargs):
             self.attempts += 1
-            assert kwargs == {"wait_until": "domcontentloaded", "timeout": 90000}
+            assert kwargs == {"wait_until": "domcontentloaded", "timeout": 60000}
             raise unshipped_list.PlaywrightTimeoutError("navigation")
 
         async def wait_for_timeout(self, delay):
-            assert delay == 15000
+            assert delay == 1000
 
         def locator(self, selector):
             assert selector in ("#login_id", "#login_pw", "#login_fld > dl > dd:nth-child(5) > button")
@@ -199,7 +199,7 @@ def test_specialoffer_login_uses_order_collector_navigation_helper(monkeypatch):
     navigations = []
 
     async def goto_with_retry(page, url, **kwargs):
-        assert kwargs == dict(attempts=2, timeout_ms=90000, retry_delay_ms=15000)
+        assert kwargs == {}
         navigations.append((page, url))
         page.url = url
 
@@ -482,7 +482,8 @@ def test_http_transport_loads_intranet_orders_through_worker_api(monkeypatch):
     }
 
 
-def test_internal_order_failure_does_not_stop_channel_queries(monkeypatch):
+@pytest.mark.parametrize("retry", [False, True])
+def test_internal_order_failure_does_not_stop_channel_queries(monkeypatch, retry):
     class Page:
         def on(self, *_args):
             pass
@@ -529,8 +530,18 @@ def test_internal_order_failure_does_not_stop_channel_queries(monkeypatch):
         queried_period.update(start_at=start_at, end_at=end_at)
         raise RuntimeError("internal query unavailable")
 
+    visits = []
+
     async def login(_page, _site):
-        return None
+        visits.append(_site)
+        if retry and _site == "special":
+            raise unshipped_list.SpecialLoginConnectTimeout("timeout")
+
+    async def deferred_login(_page, *, deferred):
+        assert deferred
+        visits.append("retry")
+
+    monkeypatch.setattr(unshipped_list, "_login_specialoffer_readonly", deferred_login)
 
     async def query_site(_page, site):
         if site == "Fonch3":
@@ -543,6 +554,11 @@ def test_internal_order_failure_does_not_stop_channel_queries(monkeypatch):
 
     progress = []
     result = asyncio.run(unshipped_list.run(on_progress=progress.append))
+    assert visits == [s for s, _ in unshipped_list.CHANNELS] + (["retry"] if retry else [])
+    if retry:
+        assert progress[-2]["currentSite"] == unshipped_list.CHANNELS[0][1]
+        assert result["summary"][0]["deferredRetry"]
+        assert result["summary"][0]["success"]
     for payload in (progress[-1], result):
         traced = {item["siteCode"]: item["diagnostics"] for item in payload["summary"]
                   if "diagnostics" in item}
@@ -749,10 +765,10 @@ def test_special_first_limits_unreachable_login_to_two_gets():
     page.url = "about:blank"
     page.goto.side_effect = unshipped_list.PlaywrightTimeoutError("timeout")
     page.wait_for_url.side_effect = unshipped_list.PlaywrightTimeoutError("timeout")
-    with pytest.raises(unshipped_list.ChannelLoginError, match="TimeoutError"):
+    with pytest.raises(unshipped_list.SpecialLoginConnectTimeout, match="TimeoutError"):
         asyncio.run(unshipped_list._login_specialoffer_readonly(page))
     assert page.goto.await_count == 2
-    page.wait_for_timeout.assert_awaited_once_with(15000)
+    page.wait_for_timeout.assert_awaited_once_with(1000)
     page.route.assert_not_awaited()
     page.fill.assert_not_awaited()
     page.click.assert_not_awaited()
@@ -764,7 +780,8 @@ def test_special_browser_connect_timeout_is_sanitized():
     page = AsyncMock()
     page.url = "about:blank"
     page.goto.side_effect = unshipped_list.PlaywrightError("ERR_CONNECTION_TIMED_OUT private-detail")
-    with pytest.raises(unshipped_list.ChannelLoginError, match="ERR_CONNECTION_TIMED_OUT") as error:
-        asyncio.run(unshipped_list._login_specialoffer_readonly(page))
+    with pytest.raises(unshipped_list.SpecialLoginConnectTimeout, match="ERR_CONNECTION_TIMED_OUT") as error:
+        asyncio.run(unshipped_list._login_specialoffer_readonly(page, deferred=True))
+    assert page.goto.await_count == 1
     assert "private-detail" not in str(error.value)
     page.click.assert_not_awaited()
