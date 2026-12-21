@@ -8,13 +8,13 @@ from order_worker.sites import unshipped_list
 
 def test_unshipped_list_covers_eight_requested_channels():
     assert [code for code, _ in unshipped_list.CHANNELS] == [
+        "special",
         "ownerclan",
         "Fownerclan",
         "onch3",
         "Fonch3",
         "domeggook",
         "Fdomeggook",
-        "special",
         "domegod",
     ]
 
@@ -132,11 +132,11 @@ def test_specialoffer_login_accepts_hidden_form_after_url_wait_timeout(monkeypat
 @pytest.mark.parametrize("url", ["about:blank", "https://example.org/bbs/login.php",
                                  unshipped_list.SPECIALOFFER_HOME_URL])
 def test_specialoffer_timeout_requires_login_document(url, monkeypatch):
-    async def timeout(*_args):
+    async def timeout(*_args, **_kwargs):
         raise unshipped_list.PlaywrightTimeoutError("navigation")
 
     monkeypatch.setattr(unshipped_list.specialoffer, "goto_with_retry", timeout)
-    page = type("Page", (), {"url": url})()
+    page = type("Page", (), {"url": url, "wait_for_url": timeout})()
     with pytest.raises(unshipped_list.ChannelLoginError, match="이동 실패"):
         asyncio.run(unshipped_list._open_specialoffer_login(page))
 
@@ -149,11 +149,11 @@ def test_specialoffer_waits_for_late_form_after_final_timeout(appears):
 
         async def goto(self, _url, **kwargs):
             self.attempts += 1
-            assert kwargs == {"wait_until": "domcontentloaded", "timeout": 60000}
+            assert kwargs == {"wait_until": "domcontentloaded", "timeout": 90000}
             raise unshipped_list.PlaywrightTimeoutError("navigation")
 
         async def wait_for_timeout(self, delay):
-            assert delay == 1000
+            assert delay == 15000
 
         def locator(self, selector):
             assert selector in ("#login_id", "#login_pw", "#login_fld > dl > dd:nth-child(5) > button")
@@ -198,7 +198,8 @@ def test_specialoffer_login_reports_navigation_exception_type_only():
 def test_specialoffer_login_uses_order_collector_navigation_helper(monkeypatch):
     navigations = []
 
-    async def goto_with_retry(page, url):
+    async def goto_with_retry(page, url, **kwargs):
+        assert kwargs == dict(attempts=2, timeout_ms=90000, retry_delay_ms=15000)
         navigations.append((page, url))
         page.url = url
 
@@ -551,7 +552,7 @@ def test_internal_order_failure_does_not_stop_channel_queries(monkeypatch):
 
     assert len(result["summary"]) == len(unshipped_list.CHANNELS)
     assert sum(channel["success"] for channel in result["summary"]) == len(unshipped_list.CHANNELS) - 1
-    assert result["summary"][3]["error"] == "조회 실패"
+    assert next(row for row in result["summary"] if row["siteCode"] == "Fonch3")["error"] == "조회 실패"
     assert result["intranetQuerySuccess"] is False
     assert result["intranetQueryError"] == "인트라넷 주문 조회 실패"
     assert result["status"] == "partial"
@@ -585,28 +586,6 @@ def test_ownerclan_query_timeout_is_sanitized(monkeypatch):
     with pytest.raises(unshipped_list.PublicQueryError) as exc:
         asyncio.run(unshipped_list._query_site(None, "ownerclan"))
     assert str(exc.value) == "주문목록 페이지 응답 대기 시간 초과"
-
-
-def test_specialoffer_retries_uncommitted_login(monkeypatch):
-    async def timeout(*args):
-        raise unshipped_list.PlaywrightTimeoutError("navigation")
-
-    class Page:
-        url = "about:blank"
-
-        async def goto(self, url, wait_until, timeout):
-            assert wait_until == "commit"
-            self.url = url
-
-        def locator(self, selector):
-            assert selector in ("#login_id", "#login_pw", "#login_fld > dl > dd:nth-child(5) > button")
-            return self
-
-        async def wait_for(self, **kwargs):
-            pass
-
-    monkeypatch.setattr(unshipped_list.specialoffer, "goto_with_retry", timeout)
-    asyncio.run(unshipped_list._open_specialoffer_login(Page()))
 
 
 def test_special_late_commit(monkeypatch):
@@ -738,23 +717,6 @@ def test_pending_list_browser_fixture():
     asyncio.run(check())
 
 
-def test_special_document_uses_independent_connection_once():
-    from unittest.mock import AsyncMock, Mock
-
-    route = AsyncMock()
-    route.request = Mock(resource_type="document", method="GET")
-    route.request.is_navigation_request.return_value = True
-    asyncio.run(unshipped_list._special_document(route))
-    route.fetch.assert_awaited_once_with(max_redirects=0, max_retries=0, timeout=30000)
-    route.fulfill.assert_awaited_once_with(response=route.fetch.return_value)
-    route.fetch.return_value.dispose.assert_awaited_once()
-
-    route.fetch.side_effect = unshipped_list.PlaywrightError("timeout")
-    asyncio.run(unshipped_list._special_document(route))
-    route.abort.assert_awaited_once_with("timedout")
-    route.continue_.assert_not_awaited()
-
-
 def test_owner_export_requires_schema_and_skips_shipped():
     from io import BytesIO
     from openpyxl import Workbook
@@ -779,48 +741,30 @@ def test_owner_export_requires_schema_and_skips_shipped():
         read()
 
 
-def test_special_public_get_recovery_and_post_passthrough(monkeypatch):
-    from unittest.mock import AsyncMock, Mock
+def test_special_first_limits_unreachable_login_to_two_gets():
+    from unittest.mock import AsyncMock
 
-    route = AsyncMock()
-    route.request = Mock(method="GET", url=unshipped_list.SPECIALOFFER_LOGIN_URL, resource_type="document")
-    route.fetch.side_effect = unshipped_list.PlaywrightError("ETIMEDOUT private")
-    page = Mock(unshipped_diagnostics=[])
-    response = Mock(status_code=200, headers={}, content=b"form")
-    response.raw.headers.getlist.return_value = []
-    get = Mock(return_value=response)
-    monkeypatch.setattr(unshipped_list, "_public_login_get", get)
-    asyncio.run(unshipped_list._special_document(route, page))
-    route.fulfill.assert_awaited_once()
-    assert "private" not in str(page.unshipped_diagnostics)
-    route.request.method = "POST"
-    asyncio.run(unshipped_list._special_document(route, page))
-    route.continue_.assert_awaited_once()
-    route.fetch.assert_awaited_once()
-    get.assert_called_once()
-
-
-def test_special_connect_timeout_stops_before_credentials(monkeypatch):
-    from unittest.mock import AsyncMock, Mock
-
-    u = unshipped_list
-    page = AsyncMock(url="about:blank", unshipped_diagnostics=[])
-    route = AsyncMock()
-    route.request = Mock(method="GET", url=u.SPECIALOFFER_LOGIN_URL, resource_type="document")
-    route.fetch.side_effect = u.PlaywrightError("Timeout")
-    get = Mock(side_effect=u.requests.ConnectTimeout("private"))
-    monkeypatch.setattr(u, "_public_login_get", get)
-    monkeypatch.setattr(u.specialoffer, "goto_with_retry", AsyncMock(side_effect=u.PlaywrightTimeoutError("timeout")))
-
-    async def navigate(*args, **kwargs):
-        await page.route.await_args.args[1](route)
-        raise u.PlaywrightError("aborted")
-
-    page.goto.side_effect = navigate
-    with pytest.raises(u.ChannelLoginError, match="ConnectTimeout"):
-        asyncio.run(u._login_specialoffer_readonly(page))
-    get.assert_called_once()
-    route.abort.assert_awaited_once()
+    assert unshipped_list.CHANNELS[0][0] == "special"
+    page = AsyncMock()
+    page.url = "about:blank"
+    page.goto.side_effect = unshipped_list.PlaywrightTimeoutError("timeout")
+    page.wait_for_url.side_effect = unshipped_list.PlaywrightTimeoutError("timeout")
+    with pytest.raises(unshipped_list.ChannelLoginError, match="TimeoutError"):
+        asyncio.run(unshipped_list._login_specialoffer_readonly(page))
+    assert page.goto.await_count == 2
+    page.wait_for_timeout.assert_awaited_once_with(15000)
+    page.route.assert_not_awaited()
     page.fill.assert_not_awaited()
-    page.wait_for_url.assert_not_awaited()
-    assert "private" not in str(page.unshipped_diagnostics)
+    page.click.assert_not_awaited()
+
+
+def test_special_browser_connect_timeout_is_sanitized():
+    from unittest.mock import AsyncMock
+
+    page = AsyncMock()
+    page.url = "about:blank"
+    page.goto.side_effect = unshipped_list.PlaywrightError("ERR_CONNECTION_TIMED_OUT private-detail")
+    with pytest.raises(unshipped_list.ChannelLoginError, match="ERR_CONNECTION_TIMED_OUT") as error:
+        asyncio.run(unshipped_list._login_specialoffer_readonly(page))
+    assert "private-detail" not in str(error.value)
+    page.click.assert_not_awaited()

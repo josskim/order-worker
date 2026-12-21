@@ -39,6 +39,9 @@ async def goto_with_retry(
     page: Page,
     url: str,
     attempts: int = NAVIGATION_ATTEMPTS,
+    *,
+    timeout_ms: int = NAVIGATION_TIMEOUT_MS,
+    retry_delay_ms: int = 1000,
 ) -> None:
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
@@ -46,7 +49,7 @@ async def goto_with_retry(
             await page.goto(
                 url,
                 wait_until="domcontentloaded",
-                timeout=NAVIGATION_TIMEOUT_MS,
+                timeout=timeout_ms,
             )
             return
         except PlaywrightError as exc:
@@ -57,7 +60,7 @@ async def goto_with_retry(
             if attempt >= attempts:
                 raise
             print(f"  [{LABEL}] 페이지 이동 재시도 {attempt}/{attempts}: {url}")
-            await page.wait_for_timeout(1000 * attempt)
+            await page.wait_for_timeout(retry_delay_ms * attempt)
     raise RuntimeError(f"페이지 이동 실패: {url} / {last_error}")
 
 

@@ -31,13 +31,13 @@ DOMEGGOOK_CHANNELS = {"domeggook", "Fdomeggook"}
 SPECIALOFFER_LOGIN_URL = "https://specialoffer.kr/bbs/login.php"
 SPECIALOFFER_HOME_URL = "https://specialoffer.kr/mypage/page.php?code=seller_main"
 CHANNELS = (
+    ("special", "스페셜오퍼"),
     ("ownerclan", "오너클랜"),
     ("Fownerclan", "F오너클랜"),
     ("onch3", "온채널"),
     ("Fonch3", "F온채널"),
     ("domeggook", "도매꾹"),
     ("Fdomeggook", "F도매꾹"),
-    ("special", "스페셜오퍼"),
     ("domegod", "도매의신"),
 )
 
@@ -681,84 +681,22 @@ async def _owner_export(page, site):
     return records
 
 
-def _public_login_get():
-    with requests.Session() as session:
-        session.trust_env = False
-        return session.get(SPECIALOFFER_LOGIN_URL, allow_redirects=False, timeout=(8, 10))
-
-
-async def _special_document(route, page=None):
-    # Use Playwright's independent HTTP client with the same context cookies.
-    # Let the browser handle redirects. Never replay a login POST.
-    request = route.request
-    if request.method != "GET" or not request.is_navigation_request() or request.resource_type != "document":
-        await route.continue_()
-        return
-    if page is not None:
-        _diagnose(page, "[unshipped:special] http request")
-    try:
-        response = await route.fetch(max_redirects=0, max_retries=0, timeout=30000)
-    except PlaywrightError as exc:
-        if page is not None:
-            reason = next((s for s in ("ETIMEDOUT", "ECONNRESET", "ENOTFOUND", "ECONNREFUSED", "Timeout")
-                           if s.lower() in str(exc).lower()), "other")
-            _diagnose(page, f"[unshipped:special] http failed {reason}")
-            # Try a different TLS stack only on the public login GET, without credentials.
-            if request.method == "GET" and request.url == SPECIALOFFER_LOGIN_URL:
-                _diagnose(page, "[unshipped:special] independent GET")
-                try:
-                    login = await asyncio.to_thread(_public_login_get)
-                    _diagnose(page, f"[unshipped:special] independent response {login.status_code}")
-                    cookies = login.raw.headers.getlist("Set-Cookie")
-                    if login.status_code == 200 and len(cookies) <= 1:
-                        headers = {k.lower(): v for k, v in login.headers.items()
-                                   if k.lower() in {"content-type", "content-security-policy",
-                                                    "referrer-policy", "x-frame-options"}}
-                        if cookies:
-                            headers["set-cookie"] = cookies[0]
-                        await route.fulfill(status=200, headers=headers, body=login.content)
-                        return
-                except requests.RequestException as error:
-                    _diagnose(page, f"[unshipped:special] independent failed {type(error).__name__}")
-                    if isinstance(error, requests.ConnectTimeout):
-                        page.special_login_connect_timeout = True
-        await route.abort("timedout")
-        return
-    try:
-        if page is not None:
-            _diagnose(page, f"[unshipped:special] http response {response.status}")
-        await route.fulfill(response=response)
-    finally:
-        await response.dispose()
-
-
 async def _open_specialoffer_login(page: Page) -> None:
-    page.special_login_connect_timeout = False
+    # Only retry the public GET. Keep the browser session for the single login submission.
     try:
-        # Match the order collector's extended DOM-ready wait and transient retry.
-        await specialoffer.goto_with_retry(page, SPECIALOFFER_LOGIN_URL)
+        await specialoffer.goto_with_retry(
+            page, SPECIALOFFER_LOGIN_URL, attempts=2, timeout_ms=90000, retry_delay_ms=15000,
+        )
     except PlaywrightTimeoutError:
         _diagnose(page, f"[unshipped:special] shared-timeout path={_route(page.url)}")
-        # The shared retry samples visibility only once. Allow the normal
-        # form wait only when the expected login document has committed.
-        current = urlsplit(page.url)
-        if current._replace(query="", fragment="").geturl() != SPECIALOFFER_LOGIN_URL:
-            if hasattr(page, "route"):
-                await page.route(SPECIALOFFER_LOGIN_URL, lambda route: _special_document(route, page), times=1)
+        if urlsplit(page.url)._replace(query="", fragment="").geturl() != SPECIALOFFER_LOGIN_URL:
             try:
-                await page.goto(SPECIALOFFER_LOGIN_URL, wait_until="commit",
-                                timeout=specialoffer.NAVIGATION_TIMEOUT_MS)
-            except Exception as exc:
-                if page.special_login_connect_timeout:
-                    raise ChannelLoginError("로그인 전 독립 GET 연결 시간 초과 (ConnectTimeout)") from None
-                if not isinstance(exc, PlaywrightTimeoutError):
-                    raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError) · 로그인 경로 진입 미확인") from None
-                _diagnose(page, f"[unshipped:special] commit-timeout path={_route(page.url)}")
-                try:
-                    await page.wait_for_url(SPECIALOFFER_LOGIN_URL, wait_until="commit", timeout=5000)
-                except PlaywrightError:
-                    raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError) · 로그인 경로 진입 미확인") from None
+                await page.wait_for_url(SPECIALOFFER_LOGIN_URL, wait_until="commit", timeout=5000)
+            except PlaywrightError:
+                raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError) · 로그인 경로 진입 미확인") from None
     except Exception as exc:
+        if isinstance(exc, PlaywrightError) and "ERR_CONNECTION_TIMED_OUT" in str(exc):
+            raise ChannelLoginError("로그인 전 GET 연결 시간 초과 (ERR_CONNECTION_TIMED_OUT)") from None
         raise ChannelLoginError(f"로그인 페이지 이동 실패 ({type(exc).__name__})") from None
 
     if urlsplit(page.url)._replace(query="", fragment="").geturl() != SPECIALOFFER_LOGIN_URL:
