@@ -13,6 +13,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from order_worker import config
 from order_worker.database_transport import connection
 from order_worker.sites import (
+    domeggook,
     domeggook_invoice,
     domesin_invoice,
     onchannel_invoice,
@@ -24,6 +25,7 @@ from order_worker.sites import (
 
 KST = ZoneInfo("Asia/Seoul")
 OWNERCLAN_CHANNELS = {"ownerclan", "Fownerclan"}
+DOMEGGOOK_CHANNELS = {"domeggook", "Fdomeggook"}
 SPECIALOFFER_LOGIN_URL = "https://specialoffer.kr/bbs/login.php"
 SPECIALOFFER_HOME_URL = "https://specialoffer.kr/mypage/page.php?code=seller_main"
 CHANNELS = (
@@ -85,6 +87,10 @@ class ChannelLoginError(RuntimeError):
 
 class ChannelQueryError(RuntimeError):
     pass
+
+
+class PublicQueryError(ChannelQueryError):
+    """Only fixed, non-sensitive messages for the channel summary."""
 
 
 def _now() -> datetime:
@@ -209,6 +215,9 @@ def _matches_order(record: dict[str, Any], order: dict[str, Any], site: str | No
         for index in order_indexes
         if index < len(record.get("cells", []))
     ]
+    if site in DOMEGGOOK_CHANNELS:
+        number = str(order.get("order_num1") or order.get("order_num2") or "").strip()
+        return bool(number) and any(value.strip() == number for value in selected_values)
     if not selected_values and site not in OWNERCLAN_CHANNELS:
         selected_values = values
 
@@ -228,6 +237,12 @@ def _matches_order(record: dict[str, Any], order: dict[str, Any], site: str | No
 def _record_is_unshipped(record: dict[str, Any], site: str | None = None) -> bool:
     headers = [str(header or "") for header in record.get("headers", [])]
     cells = [str(cell or "") for cell in record.get("cells", [])]
+    if site in DOMEGGOOK_CHANNELS:
+        for header, value in zip(headers, cells):
+            if re.search(r"(운송장|송장)\s*(번호|no)", header, re.I) and re.search(r"\d{6}", value.replace("-", "")):
+                return False
+            if re.search(r"상태|구분|현황", header) and re.search(r"(출고|발송|배송)\s*(중|완료)|발송됨", value):
+                return False
     if site in OWNERCLAN_CHANNELS and any(_normalized(value) in OWNERCLAN_SHIPPED_VALUES for value in cells):
         return False
     status_indexes = [index for index, header in enumerate(headers) if STATUS_HEADER.search(header)]
@@ -345,6 +360,42 @@ EXTRACT_ROWS_SCRIPT = """() => {
 }"""
 
 
+# TUI Grid renders headers and frozen columns in separate tables.
+DOMEGGOOK_ROWS = r"""() => {
+  const grid = document.querySelector('#lGrid');
+  if (!grid) return [];
+  const labels = new Map(), rows = new Map();
+  for (const h of grid.querySelectorAll('.tui-grid-header-area [data-column-name]'))
+    labels.set(h.dataset.columnName, h.textContent.trim());
+  for (const cell of grid.querySelectorAll('.tui-grid-body-area td[data-row-key][data-column-name]')) {
+    if (!cell.getClientRects().length) continue;
+    const {rowKey, columnName} = cell.dataset;
+    const label = labels.get(columnName);
+    if (!label) continue;
+    if (!rows.has(rowKey)) rows.set(rowKey, {headers: [], cells: []});
+    const row = rows.get(rowKey);
+    row.headers.push(label);
+    row.cells.push(cell.innerText.trim());
+  }
+  return [...rows.values()];
+}"""
+
+
+async def _domeggook_orders(page: Page) -> list[dict[str, Any]]:
+    for _ in range(20):
+        count = domeggook.parse_order_list_count(await page.locator("body").inner_text())
+        if count == 0:
+            return []
+        rows = await page.evaluate(DOMEGGOOK_ROWS)
+        if count and len(rows) == count and all(
+            any(ORDER_HEADER.search(h) and v.strip() for h, v in zip(row["headers"], row["cells"]))
+            for row in rows
+        ):
+            return rows
+        await page.wait_for_timeout(500)
+    raise PublicQueryError("발주·발송 전체 건수와 주문번호 열을 확인하지 못했습니다. 페이지 누락 가능성")
+
+
 async def _extract_page(page: Page) -> dict[str, Any]:
     combined: dict[str, Any] = {"rows": [], "hasOrderTable": False, "emptyMessage": False}
     for frame in page.frames:
@@ -415,9 +466,16 @@ async def _open_specialoffer_login(page: Page) -> None:
         # form wait only when the expected login document has committed.
         current = urlsplit(page.url)
         if current._replace(query="", fragment="").geturl() != SPECIALOFFER_LOGIN_URL:
-            raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError)") from None
+            try:
+                await page.goto(SPECIALOFFER_LOGIN_URL, wait_until="commit",
+                                timeout=specialoffer.NAVIGATION_TIMEOUT_MS)
+            except Exception:
+                raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError) · 재시도 후 문서 응답 없음") from None
     except Exception as exc:
         raise ChannelLoginError(f"로그인 페이지 이동 실패 ({type(exc).__name__})") from None
+
+    if urlsplit(page.url)._replace(query="", fragment="").geturl() != SPECIALOFFER_LOGIN_URL:
+        raise ChannelLoginError("로그인 페이지 이동 실패 (예상 경로와 다름)")
 
     try:
         await page.locator("#login_id").wait_for(state="visible", timeout=20000)
@@ -461,7 +519,12 @@ async def _login(page: Page, site: str) -> None:
     try:
         if site in ownerclan_invoice.ACCOUNTS:
             user_id, password, label = ownerclan_invoice.ACCOUNTS[site]
-            await ownerclan_invoice.login(page, user_id, password, label)
+            try:
+                await ownerclan_invoice.login(page, user_id, password, label)
+            except PlaywrightTimeoutError:
+                raise ChannelLoginError("로그인 페이지 또는 제출 후 응답 대기 시간 초과") from None
+            except PlaywrightError:
+                raise ChannelLoginError("로그인 페이지 이동 또는 양식 처리 실패") from None
         elif site in onchannel_invoice.ACCOUNTS:
             user_id, password, label = onchannel_invoice.ACCOUNTS[site]
             await onchannel_invoice.login(page, user_id, password, label)
@@ -504,10 +567,7 @@ async def _query_site(page: Page, site: str) -> tuple[list[dict[str, Any]], bool
             await page.wait_for_load_state("domcontentloaded", timeout=20000)
             await _raise_if_login_page(page, site)
             await page.wait_for_timeout(700)
-            result = await _extract_page(page)
-            if not result["rows"] and not result["emptyMessage"]:
-                raise ChannelQueryError("조회 실패")
-            return result["rows"], False
+            return await _domeggook_orders(page), False
         except ChannelQueryError:
             raise
         except Exception:
@@ -530,17 +590,25 @@ async def _query_site(page: Page, site: str) -> tuple[list[dict[str, Any]], bool
     for route in routes:
         try:
             result = await _open(page, route, site)
+            if site in OWNERCLAN_CHANNELS and not result["hasOrderTable"] and not result["emptyMessage"]:
+                raise PublicQueryError("주문목록에서 주문번호 열을 찾지 못했습니다.")
             if not result["rows"] and not result["emptyMessage"]:
                 failed_routes += 1
                 continue
             succeeded_routes += 1
             results.extend(result["rows"])
-        except ChannelLoginError:
+        except (ChannelLoginError, ChannelQueryError):
             raise
+        except PlaywrightTimeoutError:
+            if site in OWNERCLAN_CHANNELS:
+                raise PublicQueryError("주문목록 페이지 응답 대기 시간 초과") from None
+            failed_routes += 1
         except Exception:
+            if site in OWNERCLAN_CHANNELS:
+                raise PublicQueryError("주문목록 페이지 이동 또는 표 읽기 실패") from None
             failed_routes += 1
     if succeeded_routes == 0:
-        raise ChannelQueryError("조회 실패")
+        raise PublicQueryError("주문목록 행과 빈 목록 안내를 확인하지 못했습니다.")
 
     deduplicated: dict[tuple[str, ...], dict[str, Any]] = {}
     for record in results:
@@ -588,6 +656,8 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
                 page = await context.new_page()
                 if site == "special":
                     page.set_default_navigation_timeout(specialoffer.NAVIGATION_TIMEOUT_MS)
+                elif site in OWNERCLAN_CHANNELS:
+                    page.set_default_timeout(30000)
                 else:
                     page.set_default_timeout(15000)
                 try:
@@ -609,7 +679,7 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
                             if channel_result["success"] or records:
                                 for order, record in _matched_orders(site, records, internal_orders):
                                     result_items[int(order["id"])] = _make_item(order, label, record)
-                        except ChannelLoginError as exc:
+                        except (ChannelLoginError, PublicQueryError) as exc:
                             channel_result["error"] = str(exc) or "로그인 실패"
                         except Exception:
                             channel_result["error"] = "조회 실패"

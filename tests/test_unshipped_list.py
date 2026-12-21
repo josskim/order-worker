@@ -551,3 +551,49 @@ def test_internal_order_failure_does_not_stop_channel_queries(monkeypatch):
     }
     assert result["shippedDateFrom"] == "2026-12-17"
     assert result["shippedDateTo"] == "2026-12-18"
+
+
+@pytest.mark.parametrize("site", ["domeggook", "Fdomeggook"])
+def test_domeggook_only_matches_pending_order_column(site):
+    order = dict(id=1, site=site, order_num1="77874245", order_num2="77902481")
+    records = [{"headers": ["주문번호", "상품번호"], "cells": [number, "77874245"]}
+               for number in "77902481 77900195 77890927 77740464 77740393".split()]
+    records.extend([
+        {"cells": ["77874245"], "links": ["?order=77874245"]},
+        {"headers": ["주문번호", "송장번호"], "cells": ["77874245", "257495358433"]},
+        {"headers": ["주문번호", "발송상태"], "cells": ["77874245", "발송완료"]},
+    ])
+    assert not unshipped_list._matched_orders(site, records, [order])
+    assert unshipped_list._matched_orders(site, records, [dict(order, order_num1="77902481")])
+
+
+def test_ownerclan_query_timeout_is_sanitized(monkeypatch):
+    async def timeout(*args):
+        raise unshipped_list.PlaywrightTimeoutError("raw detail")
+
+    monkeypatch.setattr(unshipped_list, "_open", timeout)
+    with pytest.raises(unshipped_list.PublicQueryError) as exc:
+        asyncio.run(unshipped_list._query_site(None, "ownerclan"))
+    assert str(exc.value) == "주문목록 페이지 응답 대기 시간 초과"
+
+
+def test_specialoffer_retries_uncommitted_login(monkeypatch):
+    async def timeout(*args):
+        raise unshipped_list.PlaywrightTimeoutError("navigation")
+
+    class Page:
+        url = "about:blank"
+
+        async def goto(self, url, wait_until, timeout):
+            assert wait_until == "commit"
+            self.url = url
+
+        def locator(self, selector):
+            assert selector == "#login_id"
+            return self
+
+        async def wait_for(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(unshipped_list.specialoffer, "goto_with_retry", timeout)
+    asyncio.run(unshipped_list._open_specialoffer_login(Page()))
