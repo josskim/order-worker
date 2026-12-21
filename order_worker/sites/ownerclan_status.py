@@ -9,12 +9,12 @@ from typing import Any
 from playwright.async_api import Browser, Page, TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from order_worker import config
+from order_worker.sites.ownerclan_login import login_supplier
 from order_worker.sites.ownerclan import ACCOUNTS
 from order_worker.sites.status_utils import ProductNotFound, failed, product_not_found
 
 
 MANAGEMENT_URL = "https://ownerclan.com/vender/product_myprd.php"
-LOGIN_URL = "https://ownerclan.com/vender/login.php"
 DISCONTINUED_MESSAGE = "단종 · 재등록 필요"
 
 
@@ -231,15 +231,7 @@ async def _login(page: Page, account) -> None:
     print(f"PROGRESS: [{label}] 로그인 중...")
     page.set_default_timeout(12000)
     page.set_default_navigation_timeout(15000)
-    await _goto(page, LOGIN_URL)
-    await page.fill('input[name="id"]', user_id)
-    await page.fill('input[name="passwd"]', password)
-    try:
-        await page.click('input[type="submit"]')
-    except PlaywrightTimeoutError:
-        pass
-    await page.wait_for_timeout(800)
-    await _stop_loading(page)
+    await login_supplier(page, user_id, password)
 
 
 async def _search_product(page: Page, product_code: str, account):

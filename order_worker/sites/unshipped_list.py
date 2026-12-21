@@ -454,6 +454,8 @@ async def _extract_page(page: Page, *, mode: str = "") -> dict[str, Any]:
 
 async def _is_login_page(page: Page, site: str) -> bool:
     path = urlsplit(str(page.url)).path.casefold()
+    if site in ownerclan_invoice.ACCOUNTS and path in {"/v2/member/loginform.php", "/v2/member/login.php"}:
+        return True
     expected_login_path = LOGIN_PAGE_PATHS.get(site, "").casefold()
     if expected_login_path and path == expected_login_path:
         return True

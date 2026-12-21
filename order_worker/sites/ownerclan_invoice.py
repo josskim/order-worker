@@ -6,6 +6,7 @@ from pathlib import Path
 from playwright.async_api import Page, async_playwright
 
 from order_worker import config
+from order_worker.sites.ownerclan_login import login_supplier
 from order_worker.sites.invoice_utils import download_invoice_export, parse_ownerclan_result
 
 
@@ -17,12 +18,7 @@ ACCOUNTS = {
 
 async def login(page: Page, user_id: str, password: str, label: str) -> None:
     print(f"PROGRESS: [{label}] 로그인 중...")
-    await page.goto("https://ownerclan.com/vender/login.php")
-    await page.wait_for_load_state("domcontentloaded")
-    await page.fill('input[name="id"]', user_id)
-    await page.fill('input[name="passwd"]', password)
-    await page.click('input[type="submit"]')
-    await page.wait_for_load_state("networkidle")
+    await login_supplier(page, user_id, password)
 
 
 async def click_first_visible(page: Page, selectors: list[str], timeout: int = 10000) -> None:

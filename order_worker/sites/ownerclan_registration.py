@@ -11,11 +11,11 @@ import requests
 from playwright.async_api import Page, async_playwright
 
 from order_worker import config
+from order_worker.sites.ownerclan_login import login_supplier
 from order_worker.sites.ownerclan import ACCOUNTS
 from order_worker.sites.ownerclan_status import _click_product_search, _select_product_name_search, row_has_remote_status
 
 
-LOGIN_URL = "https://ownerclan.com/vender/login.php"
 REGISTER_URL = "https://ownerclan.com/vender/product_register.php"
 MANAGEMENT_URL = "https://ownerclan.com/vender/product_myprd.php"
 LABELS = {"ownerclan": "오너클랜", "Fownerclan": "F오너클랜"}
@@ -41,17 +41,7 @@ async def _login(page: Page, account) -> None:
     print(f"PROGRESS: [{label}] 상품등록 로그인 중...")
     page.set_default_timeout(10000)
     page.set_default_navigation_timeout(10000)
-    await page.goto(LOGIN_URL, wait_until="domcontentloaded")
-    await page.fill('input[name="id"]', user_id)
-    await page.fill('input[name="passwd"]', password)
-    try:
-        await page.click('input[type="submit"]')
-    except Exception:
-        # 오너클랜 로그인 완료 화면에 장시간 연결되는 보조 리소스가 있어
-        # 탐색 타임아웃이 나더라도 인증 쿠키는 이미 발급되어 있다.
-        pass
-    await page.wait_for_timeout(1000)
-    await _stop_loading(page)
+    await login_supplier(page, user_id, password)
 
 
 async def _goto(page: Page, url: str) -> None:
