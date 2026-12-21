@@ -644,6 +644,47 @@ def test_pending_list_retries_and_requires_stable_empty(site, monkeypatch):
     assert result["emptyMessage"] and (page.visits, page.polls) == (2, 33)
 
 
+def test_owner_header_without_rows_is_not_a_missing_header(monkeypatch):
+    class Page:
+        async def goto(self, url, **kwargs):
+            self.url = url
+
+        async def wait_for_timeout(self, delay):
+            pass
+
+    async def extract(page, mode):
+        return {"rows": [], "hasOrderTable": True, "emptyMessage": False}
+
+    monkeypatch.setattr(unshipped_list, "_extract_page", extract)
+    with pytest.raises(unshipped_list.PublicQueryError, match="주문번호 열 확인"):
+        asyncio.run(unshipped_list._query_site(Page(), "Fownerclan"))
+
+
+def test_document_diagnostics_are_structural(capsys):
+    from playwright.async_api import async_playwright
+
+    async def check():
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch()
+            page = await browser.new_page()
+            unshipped_list._trace_documents(page, "Fownerclan")
+            await page.route("**/*", lambda route: route.fulfill(
+                content_type="text/html; charset=utf-8",
+                body="""<title>주문관리 | PRIVATE</title><b class="on">발송처리</b>
+                <table><tr><th>주문번호</th><th>PRIVATE</th></tr>
+                <tr><td>PRIVATE</td></tr></table><iframe srcdoc="PRIVATE"></iframe>"""))
+            await page.goto("https://ownerclan.com/vender/order_list.php?q=PRIVATE")
+            await unshipped_list._snapshot(page, "Fownerclan", "final")
+            await browser.close()
+
+    asyncio.run(check())
+    output = capsys.readouterr().out
+    assert "PRIVATE" not in output
+    for value in ("request /vender/order_list.php", "response", "commit", "frames=2",
+                  "parent=0", "주문번호", "발송처리", "주문관리", "'rows': 2"):
+        assert value in output
+
+
 def test_pending_list_browser_fixture():
     from playwright.async_api import async_playwright
     from pathlib import Path

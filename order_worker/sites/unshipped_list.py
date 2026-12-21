@@ -453,6 +453,87 @@ async def _goto_specialoffer_readonly(page: Page, url: str) -> None:
         pass
 
 
+def _route(url):
+    parsed = urlsplit(url)
+    if parsed.hostname not in {"specialoffer.kr", "ownerclan.com"}:
+        return "blank" if url == "about:blank" else "external"
+    if parsed.path not in {"/", "/vender/login.php", "/vender/order_list.php",
+                           "/bbs/login.php", "/bbs/login_check.php", "/mypage/page.php"}:
+        return "other"
+    code = parse_qs(parsed.query).get("code", [""])[0]
+    return parsed.path + ("?" + code if code in {"seller_main", "seller_odr_2", "seller_odr_3"} else "")
+
+
+def _trace_documents(page, site):
+    if not hasattr(page, "on"):
+        return
+
+    def log(event, request, status=""):
+        if request.resource_type != "document" or not request.is_navigation_request():
+            return
+        try:
+            if request.frame != page.main_frame:
+                return
+        except PlaywrightError:
+            pass  # A navigation can start before its frame is available.
+        print(f"[unshipped:{site}] {event} {_route(request.url)} "
+              f"redirect={bool(request.redirected_from)} {status}", flush=True)
+
+    def failed(request):
+        reason = request.failure
+        log("failed", request, reason if reason in {
+            "net::ERR_ABORTED", "net::ERR_CONNECTION_RESET", "net::ERR_CONNECTION_TIMED_OUT",
+            "net::ERR_NAME_NOT_RESOLVED", "net::ERR_TOO_MANY_REDIRECTS",
+        } else "other")
+
+    page.on("request", lambda req: log("request", req))
+    page.on("response", lambda res: log("response", res.request, res.status))
+    page.on("requestfailed", failed)
+    page.on("framenavigated", lambda frame: print(
+        f"[unshipped:{site}] commit {_route(frame.url)}", flush=True
+    ) if frame == page.main_frame else None)
+
+
+_STRUCTURE = r"""() => {
+  const labels = new Set(['주문번호','주문코드','주문No','주문일','주문일자','상품명','배송상태',
+    '주문상태','송장번호','운송장번호','발송처리','주문관리','주문목록','오너클랜','스페셜오퍼',
+    '배송준비','배송준비중','발송대기','배송중','결제완료','입금완료','로그인']);
+  const safe = s => s.replace(/\s+/g,'').split(/[|>·-]/).filter(x => labels.has(x));
+  const select = q => [...document.querySelectorAll(q)].filter(x => x.getClientRects().length);
+  return {
+    title: safe(document.title),
+    active: select('.active,.on,[aria-selected=true],option:checked').flatMap(x=>safe(x.textContent)).slice(0,8),
+    login: select('input[type=password]').length,
+    excel: select('img[src*="orderexceldown"],a[href*="OrderExcel"] img').length,
+    tables: select('table').length,
+    rows: select('tr').length,
+    headers: [...new Set(select('th,thead td,[role=columnheader],tr:first-child>td')
+      .flatMap(x=>safe(x.innerText)))],
+    lists: select('table').filter(t=>t.querySelector('th,thead,img[src*="orderexceldown"]'))
+      .slice(0,12).map(t=>({rows:t.rows.length,columns:t.rows[0]?.cells.length||0}))
+  };
+}"""
+
+
+async def _snapshot(page, site, stage):
+    import asyncio
+    try:
+        frames = page.frames
+        cookies = await asyncio.wait_for(page.context.cookies([page.url]), 2)
+        print(f"[unshipped:{site}] {stage} path={_route(page.url)} "
+              f"cookies={len(cookies)} frames={len(frames)}", flush=True)
+        for index, frame in enumerate(frames):
+            try:
+                parent = frames.index(frame.parent_frame) if frame.parent_frame else -1
+                shape = await asyncio.wait_for(frame.evaluate(_STRUCTURE), 2)
+                print(f"[unshipped:{site}] {stage} frame={index} parent={parent} "
+                      f"path={_route(frame.url)} {shape}", flush=True)
+            except Exception:
+                print(f"[unshipped:{site}] {stage} frame={index} unreadable", flush=True)
+    except Exception:
+        print(f"[unshipped:{site}] {stage} snapshot unavailable", flush=True)
+
+
 async def _open_pending_list(page: Page, url: str, site: str) -> dict[str, Any]:
     expected = urlsplit(url)
 
@@ -462,6 +543,7 @@ async def _open_pending_list(page: Page, url: str, site: str) -> dict[str, Any]:
                 parse_qs(current.query).get("code") == parse_qs(expected.query).get("code"))
 
     # Repeat only the list GET. Login submission and order actions are never retried.
+    saw_table = False
     for attempt in range(2):
         try:
             response = await page.goto(url, wait_until="commit", timeout=60000 if site == "special" else 45000)
@@ -479,6 +561,7 @@ async def _open_pending_list(page: Page, url: str, site: str) -> dict[str, Any]:
             await _raise_if_login_page(page, site)
             if on_list():
                 result = await _extract_page(page, mode=site)
+                saw_table |= bool(result["hasOrderTable"])
                 if result["rows"]:
                     return result
                 empty_count = empty_count + 1 if result["emptyMessage"] else 0
@@ -490,7 +573,7 @@ async def _open_pending_list(page: Page, url: str, site: str) -> dict[str, Any]:
     await _raise_if_login_page(page, site)
     if not on_list():
         raise PublicQueryError("주문목록 이동 후 예상 경로와 다름")
-    return {"rows": [], "hasOrderTable": False, "emptyMessage": False}
+    return {"rows": [], "hasOrderTable": saw_table, "emptyMessage": False}
 
 
 async def _open(page: Page, url: str, site: str) -> dict[str, Any]:
@@ -523,9 +606,9 @@ async def _open_specialoffer_login(page: Page) -> None:
                 try:
                     await page.wait_for_url(SPECIALOFFER_LOGIN_URL, wait_until="commit", timeout=5000)
                 except PlaywrightError:
-                    raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError) · 재시도 후 문서 응답 없음") from None
+                    raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError) · 로그인 경로 진입 미확인") from None
             except Exception:
-                raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError) · 재시도 후 문서 응답 없음") from None
+                raise ChannelLoginError("로그인 페이지 이동 실패 (TimeoutError) · 로그인 경로 진입 미확인") from None
     except Exception as exc:
         raise ChannelLoginError(f"로그인 페이지 이동 실패 ({type(exc).__name__})") from None
 
@@ -541,6 +624,7 @@ async def _open_specialoffer_login(page: Page) -> None:
 
 async def _login_specialoffer_readonly(page: Page) -> None:
     await _open_specialoffer_login(page)
+    await _snapshot(page, "special", "form-ready")
     try:
         await page.fill("#login_id", specialoffer_invoice.USER_ID)
         await page.fill("#login_pw", specialoffer_invoice.PASSWORD)
@@ -646,8 +730,14 @@ async def _query_site(page: Page, site: str) -> tuple[list[dict[str, Any]], bool
     for route in routes:
         try:
             result = await _open(page, route, site)
-            if site in OWNERCLAN_CHANNELS and not result["hasOrderTable"] and not result["emptyMessage"]:
-                raise PublicQueryError("주문목록에서 주문번호 열을 찾지 못했습니다.")
+            if site in OWNERCLAN_CHANNELS or site == "special":
+                print(f"[unshipped:{site}] list={_route(route)} table={result['hasOrderTable']} "
+                      f"records={len(result['rows'])} empty={result['emptyMessage']}", flush=True)
+            if site in OWNERCLAN_CHANNELS and not result["emptyMessage"]:
+                if not result["hasOrderTable"]:
+                    raise PublicQueryError("주문목록 표 인식 실패 · 프레임 및 활성 메뉴 확인 필요")
+                if not result["rows"]:
+                    raise PublicQueryError("주문번호 열 확인 · 데이터 행과 빈 목록 안내 없음")
             if not result["rows"] and not result["emptyMessage"]:
                 failed_routes += 1
                 continue
@@ -718,7 +808,11 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
                     page.set_default_timeout(15000)
                 try:
                     try:
+                        if site in OWNERCLAN_CHANNELS or site == "special":
+                            _trace_documents(page, site)
                         await _login(page, site)
+                        if site in OWNERCLAN_CHANNELS or site == "special":
+                            await _snapshot(page, site, "after-login")
                         if site == "special":
                             page.set_default_timeout(15000)
                     except ChannelLoginError as exc:
@@ -740,6 +834,8 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
                         except Exception:
                             channel_result["error"] = "조회 실패"
                 finally:
+                    if site in OWNERCLAN_CHANNELS or site == "special":
+                        await _snapshot(page, site, "final")
                     await context.close()
                     await browser.close()
             except Exception:
