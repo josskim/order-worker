@@ -338,10 +338,34 @@ def test_ownerclan_filters_actual_shipping_status_values_without_relying_on_head
     assert not unshipped_list._record_is_unshipped(record, site)
 
 
-def test_ownerclan_keeps_payment_and_shipping_preparation_statuses_as_unshipped():
-    for status in ("결제완료", "배송준비"):
-        record = {"headers": ["주문번호", "상태"], "cells": ["OC-123456", status]}
-        assert unshipped_list._record_is_unshipped(record, "ownerclan")
+@pytest.mark.parametrize("site", ["ownerclan", "Fownerclan"])
+@pytest.mark.parametrize("status,invoice,expected", [
+    ("신규주문", "", True), ("배송준비", "", True), ("배송준비", "A1", False),
+    ("", "", None), ("미확인", "", None), ("취소", "", False), ("반품", "", False),
+    ("배송중", "", False), ("배송완료", "", False), ("결제완료", "", False),
+])
+def test_owner_pending_screen_and_export(site, status, invoice, expected):
+    from io import BytesIO
+    from openpyxl import Workbook
+
+    headers = [""] * 27
+    headers[0], headers[16], headers[20], headers[24], headers[26] = "주문상태", "주문번호", "배송일", "주문순번", "송장번호"
+    cells = [""] * 27
+    cells[0], cells[16], cells[26] = status, "123456", invoice
+    screen = {"headers": headers, "cells": cells}
+    assert unshipped_list._owner_pending(screen) is expected
+    assert unshipped_list._record_is_unshipped(screen, site) == bool(expected)
+    book = Workbook()
+    book.active.append(headers)
+    book.active.append(cells)
+    data = BytesIO()
+    book.save(data)
+    data.seek(0)
+    rows, unknown = unshipped_list._owner_export_rows(data)
+    assert unknown == int(expected is None)
+    assert bool(rows) == bool(expected)
+    if rows:
+        assert unshipped_list._record_is_unshipped(rows[0], site)
 
 
 def test_ownerclan_matching_requires_an_exact_order_number_column_value():
@@ -747,11 +771,14 @@ def test_owner_export_requires_schema_and_skips_shipped():
     with pytest.raises(ValueError):
         read()
     sheet["Q1"], sheet["U1"], sheet["Y1"], sheet["AA1"] = "주문번호", "배송일", "주문순번", "송장번호"
-    assert read() == []
+    assert read() == ([], 0)
     sheet["Q2"], sheet["Y2"] = "00123456", "12345678"
     sheet["Q3"], sheet["AA3"] = "333333", "1234"
     sheet["Q4"], sheet["U4"] = "444444", "2026-12-20"
-    assert [r["cells"] for r in read()] == [["00123456", "12345678"]]
+    assert read() == ([], 1)
+    sheet["B1"] = "상태"
+    sheet["B2"] = sheet["B3"] = sheet["B4"] = "배송준비"
+    assert [r["cells"] for r in read()[0]] == [["00123456", "12345678", "배송준비"]]
     sheet["Y5"] = "555555"
     with pytest.raises(ValueError):
         read()

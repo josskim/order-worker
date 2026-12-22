@@ -73,16 +73,28 @@ SHIPPED_STATUS = re.compile(
     r"송장\s*(등록|입력|출력)|운송장|배송\s*(중|완료)|출고\s*(완료|완료)|발송\s*완료|취소|반품|환불|반송",
     re.IGNORECASE,
 )
-OWNERCLAN_SHIPPED_VALUES = {
-    "배송중",
-    "배송완료",
-    "출고완료",
-    "발송완료",
-    "취소",
-    "반품",
-    "환불",
-    "반송",
-}
+OWNERCLAN_PENDING = {"신규주문", "배송준비"}
+OWNERCLAN_STATUS_HEADERS = {"상태", "주문상태", "처리상태", "배송상태", "진행상태", "처리단계"}
+OWNERCLAN_INVOICE = re.compile(r"(?:운송장|송장)(?:번호|no)|^(?:운송장|송장)$")
+
+
+def _owner_pending(record: dict[str, Any]) -> bool | None:
+    """None means the channel status could not be verified."""
+    statuses = []
+    for header, cell in zip(record["headers"], record["cells"]):
+        key = _normalized(header)
+        value = "" if cell is None else str(cell).strip()
+        if value and (key in {"배송일", "배송일자", "배송일시"} or OWNERCLAN_INVOICE.search(key)):
+            return False
+        if key in OWNERCLAN_STATUS_HEADERS:
+            statuses.append(re.sub(r"\s+", "", value))
+    if statuses and all(v in OWNERCLAN_PENDING for v in statuses):
+        return True
+    if any(re.search("취소|반품|환불|반송|배송중|완료|출고|발송", v) for v in statuses):
+        return False
+    return None
+
+
 class ChannelLoginError(RuntimeError):
     pass
 
@@ -249,8 +261,8 @@ def _record_is_unshipped(record: dict[str, Any], site: str | None = None) -> boo
                 return False
             if re.search(r"상태|구분|현황", header) and re.search(r"(출고|발송|배송)\s*(중|완료)|발송됨", value):
                 return False
-    if site in OWNERCLAN_CHANNELS and any(_normalized(value) in OWNERCLAN_SHIPPED_VALUES for value in cells):
-        return False
+    if site in OWNERCLAN_CHANNELS:
+        return _owner_pending(record) is True
     status_indexes = [index for index, header in enumerate(headers) if STATUS_HEADER.search(header)]
     status_values = [cells[index] for index in status_indexes if index < len(cells)]
     return not any(SHIPPED_STATUS.search(value) for value in status_values)
@@ -653,16 +665,22 @@ def _owner_export_rows(path):
         if any(i >= len(header) or _normalized(header[i]) != value for i, value in expected.items()):
             raise ValueError("unexpected export schema")
         records = []
+        unknown = 0
+        status_indexes = [i for i, h in enumerate(header) if _normalized(h) in OWNERCLAN_STATUS_HEADERS]
         for row in rows:
             if not any(row):
                 continue
             if not row[16] or not str(row[16]).strip():
                 raise ValueError("missing order number")
-            if row[20] or row[26]:
-                continue
-            records.append({"headers": ["주문번호", "주문번호"], "cells": [
-                str(row[16]).strip(), str(row[24] or "").strip()]})
-        return records
+            decision = _owner_pending({"headers": header, "cells": row})
+            if decision is None:
+                unknown += 1
+            elif decision:
+                records.append({
+                    "headers": ["주문번호", "주문번호", *[header[i] for i in status_indexes]],
+                    "cells": [str(row[i] or "").strip() for i in (16, 24, *status_indexes)],
+                })
+        return records, unknown
     finally:
         book.close()
 
@@ -678,12 +696,12 @@ async def _owner_export(page, site):
         download = await pending.value
         try:
             with (await download.path()).open("rb") as stream:
-                records = _owner_export_rows(stream)
+                records, unknown = _owner_export_rows(stream)
         finally:
             await download.delete()
     except Exception:
         raise PublicQueryError("주문목록 표 및 엑셀 확인 실패") from None
-    _diagnose(page, f"[unshipped:{site}] export pending={len(records)}")
+    _diagnose(page, f"[unshipped:{site}] export pending={len(records)} 상태 확인 불가={unknown}")
     return records
 
 
@@ -838,6 +856,9 @@ async def _query_site(page: Page, site: str) -> tuple[list[dict[str, Any]], bool
                 failed_routes += 1
                 continue
             succeeded_routes += 1
+            if site in OWNERCLAN_CHANNELS:
+                unknown = sum(_owner_pending(row) is None for row in result["rows"])
+                _diagnose(page, f"[unshipped:{site}] screen 상태 확인 불가={unknown}")
             results.extend(result["rows"])
         except (ChannelLoginError, ChannelQueryError):
             raise
