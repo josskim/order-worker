@@ -7,6 +7,7 @@ from order_worker.sites import ownerclan_status
 from order_worker.sites.ownerclan_status import (
     _goto,
     _click_product_search,
+    _open_option_editor,
     _select_product_name_search,
     option_payload_has_status,
     option_values_match,
@@ -119,6 +120,34 @@ def test_ownerclan_navigation_does_not_wait_for_network_idle() -> None:
         timeout=15000,
     )
     page.evaluate.assert_awaited_once_with("window.stop()")
+
+
+def test_ownerclan_option_popup_is_not_stopped_before_rows_load() -> None:
+    class PopupContext:
+        value = None
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    option_page = MagicMock()
+    option_page.wait_for_load_state = AsyncMock()
+    option_page.locator.return_value.count = AsyncMock(return_value=1)
+    option_page.on = MagicMock()
+    option_page.evaluate = AsyncMock()
+    context = PopupContext()
+    context.value = AsyncMock(return_value=option_page)()
+
+    editor = MagicMock()
+    editor.expect_popup.return_value = context
+    editor.locator.return_value.click = AsyncMock()
+
+    result = asyncio.run(_open_option_editor(editor))
+
+    assert result is option_page
+    option_page.evaluate.assert_not_awaited()
 
 
 def test_ownerclan_search_click_accepts_current_visible_search_button() -> None:

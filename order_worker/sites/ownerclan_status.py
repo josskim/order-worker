@@ -297,8 +297,9 @@ async def _open_option_editor(editor: Page) -> Page:
         await option_page.wait_for_load_state("domcontentloaded", timeout=15000)
     except PlaywrightTimeoutError:
         pass
-    await _stop_loading(option_page)
-    deadline = asyncio.get_running_loop().time() + 12
+    # This page populates option rows after DOMContentLoaded. Stopping it here
+    # can cancel that request and leave the option popup without any rows.
+    deadline = asyncio.get_running_loop().time() + 25
     while True:
         ready_fields = option_page.locator("select.opStatus:visible, .opValName1:visible")
         if await ready_fields.count():
