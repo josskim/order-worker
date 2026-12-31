@@ -305,11 +305,14 @@ def _matched_orders(
     orders: list[dict[str, Any]],
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     matched: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+    site_orders = [order for order in orders if order.get("site") == site]
+    if not site_orders:
+        return []
     for record in records:
         if not _record_is_unshipped(record, site):
             continue
-        for order in orders:
-            if order.get("site") == site and _matches_order(record, order, site):
+        for order in site_orders:
+            if _matches_order(record, order, site):
                 matched[int(order["id"])] = (order, record)
     return [matched[key] for key in sorted(matched)]
 
@@ -736,7 +739,6 @@ async def _open_specialoffer_login(page: Page, *, deferred: bool = False) -> Non
 
 async def _login_specialoffer_readonly(page: Page, *, deferred: bool = False) -> None:
     await _open_specialoffer_login(page, deferred=deferred)
-    await _snapshot(page, "special", "form-ready")
     try:
         await page.fill("#login_id", specialoffer_invoice.USER_ID)
         await page.fill("#login_pw", specialoffer_invoice.PASSWORD)
@@ -747,23 +749,20 @@ async def _login_specialoffer_readonly(page: Page, *, deferred: bool = False) ->
     try:
         await page.wait_for_url(
             lambda url: "/bbs/login.php" not in url,
-            wait_until="domcontentloaded",
-            timeout=60000,
+            wait_until="commit",
+            timeout=30000,
         )
     except PlaywrightError:
-        if "/bbs/login.php" in page.url:
-            try:
-                login_form_visible = await page.locator("#login_id").is_visible()
-            except Exception:
-                login_form_visible = False
-            if login_form_visible:
-                raise ChannelLoginError("로그인 후 페이지 이동을 확인하지 못했습니다.") from None
+        # The session may already be set even if the login URL is still visible.
+        # Confirm it on the protected page instead of submitting credentials again.
+        pass
 
     try:
         await _goto_specialoffer_readonly(page, SPECIALOFFER_HOME_URL)
     except Exception:
         raise ChannelLoginError("로그인 후 첫 페이지 이동 실패") from None
-    await _raise_if_login_page(page, "special")
+    if await _is_login_page(page, "special"):
+        raise ChannelLoginError("로그인 후 페이지 이동 · 보호된 페이지가 로그인 화면으로 돌아왔습니다.")
     await specialoffer_invoice.close_popup(page)
 
 
@@ -905,11 +904,30 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
     channel_results: list[dict[str, Any]] = []
     result_items: dict[int, dict[str, Any]] = {}
 
+    results_by_site: dict[str, dict[str, Any]] = {}
+
+    def publish(current_site: str | None) -> None:
+        channel_results[:] = [results_by_site[site] for site, _ in CHANNELS if site in results_by_site]
+        if on_progress:
+            try:
+                on_progress({
+                    "checkedAt": _now().isoformat(timespec="seconds"),
+                    **shipment_period,
+                    "summary": list(channel_results),
+                    "items": list(result_items.values()),
+                    "intranetQuerySuccess": intranet_query_error is None,
+                    "intranetQueryError": intranet_query_error,
+                    "currentSite": current_site,
+                })
+            except Exception:
+                pass
+
     async with async_playwright() as playwright:
-        pending = list(CHANNELS)
-        while pending:
-            site, label = pending.pop(0)
-            deferred = site == "special" and any(r["siteCode"] == site for r in channel_results)
+        browser = await playwright.chromium.launch(headless=config.HEADLESS)
+
+        async def check_channel(site: str, label: str, deferred: bool = False):
+            retry = False
+            items: dict[int, dict[str, Any]] = {}
             channel_result: dict[str, Any] = {
                 "siteCode": site,
                 "site": label,
@@ -917,76 +935,86 @@ async def run(on_progress: Callable[[dict[str, Any]], None] | None = None) -> di
                 "orderCount": 0,
             }
             try:
-                browser = await playwright.chromium.launch(headless=config.HEADLESS)
                 context = await browser.new_context(accept_downloads=site in OWNERCLAN_CHANNELS or site == "special")
-                page = await context.new_page()
-                if site == "special":
-                    page.set_default_navigation_timeout(specialoffer.NAVIGATION_TIMEOUT_MS)
-                elif site in OWNERCLAN_CHANNELS:
-                    page.set_default_timeout(30000)
-                else:
-                    page.set_default_timeout(15000)
                 try:
-                    try:
-                        if site in OWNERCLAN_CHANNELS or site == "special":
-                            _trace_documents(page, site)
-                            channel_result["diagnostics"] = getattr(page, "unshipped_diagnostics", [])
-                        if deferred:
-                            await _login_specialoffer_readonly(page, deferred=True)
-                        else:
-                            await _login(page, site)
-                        if site in OWNERCLAN_CHANNELS or site == "special":
-                            await _snapshot(page, site, "after-login")
-                        if site == "special":
-                            page.set_default_timeout(15000)
-                    except ChannelLoginError as exc:
-                        if site == "special" and not deferred and isinstance(exc, SpecialLoginConnectTimeout):
-                            pending.append((site, label))
-                        channel_result["error"] = str(exc) or "로그인 실패"
-                    except Exception:
-                        channel_result["error"] = "로그인 실패"
+                    page = await context.new_page()
+                    if site == "special":
+                        page.set_default_navigation_timeout(specialoffer.NAVIGATION_TIMEOUT_MS)
+                    elif site in OWNERCLAN_CHANNELS:
+                        page.set_default_timeout(30000)
                     else:
+                        page.set_default_timeout(15000)
+                    try:
                         try:
-                            records, partially_failed = await _query_site(page, site)
-                            channel_result["success"] = not partially_failed
-                            if partially_failed:
-                                channel_result["error"] = "일부 주문 상태 조회 실패"
-                            channel_result["orderCount"] = len(records)
-                            if channel_result["success"] or records:
-                                for order, record in _matched_orders(site, records, internal_orders):
-                                    result_items[int(order["id"])] = _make_item(order, label, record)
-                        except (ChannelLoginError, PublicQueryError) as exc:
+                            if site in OWNERCLAN_CHANNELS or site == "special":
+                                _trace_documents(page, site)
+                                channel_result["diagnostics"] = getattr(page, "unshipped_diagnostics", [])
+                            if deferred:
+                                await _login_specialoffer_readonly(page, deferred=True)
+                            else:
+                                await _login(page, site)
+                            if site in OWNERCLAN_CHANNELS or site == "special":
+                                await _snapshot(page, site, "after-login")
+                            if site == "special":
+                                page.set_default_timeout(15000)
+                        except ChannelLoginError as exc:
+                            if site == "special" and not deferred and isinstance(exc, SpecialLoginConnectTimeout):
+                                retry = True
                             channel_result["error"] = str(exc) or "로그인 실패"
                         except Exception:
-                            channel_result["error"] = "조회 실패"
+                            channel_result["error"] = "로그인 실패"
+                        else:
+                            try:
+                                records, partially_failed = await _query_site(page, site)
+                                channel_result["success"] = not partially_failed
+                                if partially_failed:
+                                    channel_result["error"] = "일부 주문 상태 조회 실패"
+                                channel_result["orderCount"] = len(records)
+                                if channel_result["success"] or records:
+                                    for order, record in _matched_orders(site, records, internal_orders):
+                                        items[int(order["id"])] = _make_item(order, label, record)
+                            except (ChannelLoginError, PublicQueryError) as exc:
+                                channel_result["error"] = str(exc) or "로그인 실패"
+                            except Exception:
+                                channel_result["error"] = "조회 실패"
+                    finally:
+                        if site in OWNERCLAN_CHANNELS or site == "special":
+                            await _snapshot(page, site, "final")
                 finally:
-                    if site in OWNERCLAN_CHANNELS or site == "special":
-                        await _snapshot(page, site, "final")
                     await context.close()
-                    await browser.close()
             except Exception:
                 channel_result["error"] = "조회 실패"
 
-            if deferred:
+            return site, channel_result, items, retry
+
+        concurrency = asyncio.Semaphore(3)
+
+        async def check_bounded(site: str, label: str):
+            async with concurrency:
+                return await check_channel(site, label)
+
+        tasks = [asyncio.create_task(check_bounded(site, label)) for site, label in CHANNELS]
+        try:
+            retry_special = False
+            for task in asyncio.as_completed(tasks):
+                site, channel_result, items, retry = await task
+                results_by_site[site] = channel_result
+                result_items.update(items)
+                retry_special |= retry
+                next_site = next((label for code, label in CHANNELS if code not in results_by_site), None)
+                publish(next_site or (dict(CHANNELS)["special"] if retry_special else None))
+            if retry_special:
+                site, channel_result, items, _ = await check_channel("special", dict(CHANNELS)["special"], deferred=True)
                 channel_result["deferredRetry"] = True
-                index = next(i for i, r in enumerate(channel_results) if r["siteCode"] == site)
-                channel_results[index] = channel_result
-            else:
-                channel_results.append(channel_result)
-            if on_progress:
-                progress = {
-                    "checkedAt": _now().isoformat(timespec="seconds"),
-                    **shipment_period,
-                    "summary": list(channel_results),
-                    "items": list(result_items.values()),
-                    "intranetQuerySuccess": intranet_query_error is None,
-                    "intranetQueryError": intranet_query_error,
-                    "currentSite": pending[0][1] if pending else None,
-                }
-                try:
-                    on_progress(progress)
-                except Exception:
-                    pass
+                results_by_site[site] = channel_result
+                result_items.update(items)
+                publish(None)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await browser.close()
 
     success_count = sum(1 for result in channel_results if result["success"])
     status = "succeeded" if success_count == len(CHANNELS) and intranet_query_error is None else "partial" if success_count else "failed"
