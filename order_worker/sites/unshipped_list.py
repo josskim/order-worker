@@ -414,9 +414,13 @@ EXTRACT_ROWS_SCRIPT = """(mode) => {
     rows.push({ headers, cells, text: text(row), attributes: [], links: [] });
   }
   const bodyText = text(document.body);
-  const emptyMessage = strict
+  const specialEmpty = mode === 'special' &&
+    Array.from(document.querySelectorAll('#forderlist td[colspan]')).some(cell =>
+      cell.parentElement.cells.length === 1 && cell.getClientRects().length > 0 &&
+      text(cell) === '자료가 없습니다.');
+  const emptyMessage = specialEmpty || (strict
     ? /(조회|검색|주문|등록|데이터)[^\\n]{0,24}(없습니다|없음|(?<!\\d)0\\s*건)/.test(document.body?.innerText || '')
-    : /(조회|검색).*(없|0건)|주문.*없|데이터가 없습니다/i.test(bodyText);
+    : /(조회|검색).*(없|0건)|주문.*없|데이터가 없습니다/i.test(bodyText));
   return { rows, hasOrderTable, emptyMessage };
 }"""
 

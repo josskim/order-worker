@@ -737,6 +737,12 @@ def test_pending_list_browser_fixture():
             await page.set_content("""<table><tr><td><input name="chk[]"></td><td>123456</td></tr></table>""")
             special = await unshipped_list._extract_page(page, mode="special")
             assert len(special["rows"]) == 1
+            await page.set_content("""<form id="forderlist"><table>
+                <thead><tr><th>주문번호</th><th>주문상품</th></tr></thead>
+                <tbody><tr><td colspan="2">자료가 없습니다.</td></tr></tbody>
+                </table></form>""")
+            empty = await unshipped_list._extract_page(page, mode="special")
+            assert empty["hasOrderTable"] and empty["emptyMessage"] and not empty["rows"]
             await page.route("https://ownerclan.com/**", lambda route: route.fulfill(
                 content_type="text/html; charset=utf-8",
                 body="""<img src="btn_orderexceldown.gif"><table>
